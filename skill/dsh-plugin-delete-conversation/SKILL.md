@@ -7,7 +7,7 @@ description: 当「删除会话」插件的菜单行不工作、消失或报错�
 
 Harness 的插件接口不承诺长期稳定，而本插件必须触碰一些 Harness 没有当作公开 API 的内部能力（会话持久化的磁盘布局、工作区存储域、会话停止路径）。因此它按"随时可以重新适配"来设计：宿主半边不导入任何 `@deepseek-ai/*` 包，所有能力都用 `ctx.get(名称)` 取用并做能力检测；也不声明 `@deepseek-ai/dsh-*` 的 peer 依赖，升级不会因为版本门被拒绝加载。
 
-**版本 0.1.7。** 本插件不与其他 bundle 共享代码，所以 Harness 升级只会影响 `compat/expected-surface.json` 里列出的那些接口面。
+**版本 0.1.8。** 本插件不与其他 bundle 共享代码，所以 Harness 升级只会影响 `compat/expected-surface.json` 里列出的那些接口面。
 
 ## 收到问题报告时的第一步
 
@@ -60,15 +60,29 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 |---|---|---|
 | `ctx.get('contextMenus')`（0.2.2 起） | 右键菜单服务是 `ctx.provide` 的上下文成员（**不是** Cordis Service，`Service.listService` 目录里查不到）。`register({ id, target: 'session', order, resolve })` 返回注销器；`resolve(value, signal)` 返回 `MenuAction[]`，字段有 `id` / `label` / `icon?: {key,src?}` / `danger?` / `separatorBefore?` / `afterContent?` / `children?` / `failureLabel?` / `run`。`target: 'session'` 的 value 是 `{ sessionId, displayTitle }`（`ContextMenuTargetMap`） | 服务缺失（0.2.1 及更早）：插件自动退回旧式组件行，功能不丢。字段改名：按 `packages/client/ui-context-menu/src/client/types.ts` 改 `activateDataPath()` 里的动作对象 |
 | keyed Slot `contextMenu.icon` | 动作图标不再接受 React 节点，而是 `{ key }`；用 `ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({ name, key }, Icon))` 注册对应组件 | 槽位改名：改 `ICON_KEY` 与 `slots.inject` 的名字；图标组件永远返回 `null` 也不会崩 |
-| keyed Slot `shell.overlay` + `Modal` / `Button` | 确认框注册在 `shell.overlay`（`list`），`inject` 面提供 `hooks: { pending, status, message }`（裸 `getSnapshot`/`subscribe` 源即可，渲染器会生成 `usePending(selector)` 等）与 `confirm`/`cancel`；弹窗用 `Modal({open,onClose,closeLabel,title,description,footer})` + `Button({variant:'outline',disabled,onClick})` 渲染，与内置归档确认框同形 | `Modal`/`Button` 缺失：`requestConfirm()` 退回 `window.confirm()`。`shell.overlay` 改名：确认框不再出现，必须改成新的 overlay 槽位 |
+| keyed Slot `shell.overlay` + `Modal` / `Button` | 确认框注册在 `shell.overlay`（`list`），`inject` 面提供 `hooks: { pending, status, message }`（裸 `getSnapshot`/`subscribe` 源即可，渲染器会生成 `usePending(selector)` 等）与 `confirm`/`cancel`；弹窗用 `Modal({open,onClose,closeLabel,title,description,footer})` + `Button({variant:'outline',disabled,onClick})` 渲染，与内置归档确认框同形。**组件导出必须用真值判断**：`Modal`/`Button` 可能是 `forwardRef`/`memo` 对象，`typeof x === 'function'` 会把它们判成不可用（0.1.7 就是这样丢了确认框） | 原语缺失只影响外观：确认框会改用插件自带的遮罩/卡片与原生按钮。`shell.overlay` 改名时确认框无处渲染，需要改到新的 overlay 槽位；浏览器会通过 `/client-status` 报 `dialog=false`，doctor 显示为 `client:confirm-dialog` |
+| 桥接 `POST /client-status` | 浏览器半边把"注册了什么"上报给宿主，doctor 以 `client:data-action` / `client:confirm-dialog` 两条 `optional` 检查与 `clientStatus` 字段展示。只存在内存里，宿主重启后需要页面重新加载一次 | 纯诊断：上报失败不影响删除。若 doctor 长期没有这两条，先确认页面加载过、再确认路由没被改名 |
 | 旧式槽位 `sidebar.workspaces.session.menu.item`（回退用） | 0.2.2 起被标注为"legacy external rows，渲染在内置 Archive 动作之前"，内置动作已迁到 `ctx.contextMenus`。本插件只在 `contextMenus` 缺失时用它，`dataActive` 为真时该组件返回 `null`，所以菜单里永远只有一项 | 只在旧版 Harness 生效；新版只要数据动作注册成功就不再渲染 |
 | `@deepseek-ai/dsh-client-ui-primitives` | 平台基线模块，无需 `dsh.client.external`。用 `MenuItemButton`（仅回退行）、`IconTrashOutlineRegular`、`Modal`、`Button` | 导出改名：`require` 已做保护，行与确认框各自的降级路径见上；可用 client `Builtin.listBuiltins` 与安装包 `src/index.ts` 核对导出名 |
 | bundle 加载约定 | 一个 classic script 只注册工厂：`window.__ModuleLoader__.load({ id, factory })`，工厂返回 `{ apply, inject }`，并且只能 `require()` 平台基线模块 | 约定变化时菜单动作与回退行都不会出现——先用 `Slots.listSubTree` 与 `contextMenus` 的注册情况确认，再改 `src/client.js` 的包装层，或改为真正的构建产物 |
 | 主题变量 | `--dsw-alias-state-error-primary`、`--dsw-alias-interactive-bg-hover-danger`、`--dsw-alias-label-caption` | 都带字面量兜底，改名只影响颜色；用 client `Theme.listTokens` 核对新名字 |
 
-## 最近一次适配的记录（0.2.1-rc.2 → 0.2.2-rc.3）
+## 最近一次适配的记录（0.2.2-rc.3 → 0.2.2-rc.5，含一次功能审查）
 
 这次升级的完整结论也记在 `compat/expected-surface.json` 的 `lastUpgradeDiff` 里，可作为下一次的参照。判断顺序：先用 `plugin_manager list_version_exemptions` 拿到 `runtimeVersion`，再跑 doctor，然后读安装目录里的 `docs/upgrade-guide/README.md` 索引挑出与插件依赖面相关的 guide，最后按上面"第一步"重采实时契约，只改真正变了的那一处。
+
+**rc.3 → rc.5 对插件没有表面变化**（官方指南只涉及网页搜索默认值与一个 DeepSeek 拒答错误码）。但按"功能是否完善"复查时，发现并修掉了一个**自己的**缺陷，值得作为以后审查的参照：
+
+| 发现 | 影响 | 处理 |
+|---|---|---|
+| 可选界面原语用 `typeof x === 'function'` 判断，而 `Modal`/`Button` 是 `forwardRef` 对象 | 确认框注册被跳过，删除退化成浏览器原生 `confirm`——而 doctor 仍报一切正常 | 改为真值判断；确认框改为**无论原语是否存在都注册**，缺失时自绘同形弹窗 |
+| doctor 只看宿主侧 | 浏览器半边悄悄坏掉时无人发现 | 浏览器把注册结果 POST 到 `/client-status`，doctor 增加两条 `optional` 检查与 `clientStatus` 字段 |
+| 语言切换后动作文案不更新 | 小瑕疵 | `labels(ctx)` 改为每次 `resolve`/渲染时计算，不再在 apply 时缓存 |
+| 删除进行中仍可再次触发 | 可能重复请求 | `resolve` 在忙碌时返回 `disabled: true` 且标签改为「正在删除…」 |
+
+这些经验适用于任何 DSH UI 插件：**组件导出用真值判断**；**把"注册成功了什么"上报给宿主**，让 doctor 覆盖两半。
+
+## 上一次适配的记录（0.2.1-rc.2 → 0.2.2-rc.3）
 
 | 变化 | 影响 | 处理 |
 |---|---|---|

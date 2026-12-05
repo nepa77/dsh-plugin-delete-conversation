@@ -1,13 +1,13 @@
 {
   "plugin": "dsh-plugin-delete-conversation",
-  "pluginVersion": "0.1.7",
+  "pluginVersion": "0.1.8",
   "adaptedFor": {
-    "capturedAt": "2026-11-16",
+    "capturedAt": "2026-12-06",
     "dshBuild": "DSH desktop nightly (profile 'desktop'), captured from the live inspector surface of the running Host and Client plus the installed upgrade guide",
-    "runtimeVersion": "0.2.2-rc.3",
-    "referenceSource": "installed @deepseek-ai/dsh 0.2.2-rc.3 (app.asar), its docs/upgrade-guide/v0.2.2-alpha.2 and v0.2.2-rc.1 guides, and the shipped packages @deepseek-ai/dsh-client-ui-context-menu + @deepseek-ai/dsh-client-ui-workspace sources",
-    "captureMethod": "cordis_inspect_query over the live runtime: host Service/Event/Config/Tool, client Service/Slots/Builtin/Theme; plus ASAR-aware file reads of the installed package sources and upgrade guides",
-    "lastUpgradeDiff": "0.2.1-rc.2 -> 0.2.2-rc.3 (breaking for this plugin): the session menu moved to the data-driven ctx.contextMenus service (packages/client/ui-context-menu), with the legacy slot sidebar.workspaces.session.menu.item re-labelled 'legacy external rows rendered before the built-in Archive action'; action icons became {key, src?} rendered through the keyed contextMenu.icon slot; MenuActionView gained danger / separatorBefore / afterContent; the confirm interaction must be a shell.overlay Modal. Archiving may now remove the Session's clean worktree (v0.2.2-rc.1/archive-worktrees). Unchanged: the session log layout is session.v4.jsonl.zstd, the workspace domain is v2, session_projcache is v7, api-session/removed still exists, webServer.register and workspaceRegistry archive/detach/unarchive/unpin are unchanged, sessionPersistence still has no delete API, and skills.register still requires a string source."
+    "runtimeVersion": "0.2.2-rc.5",
+    "referenceSource": "installed @deepseek-ai/dsh 0.2.2-rc.5 (app.asar), its docs/upgrade-guide index (v0.2.2-rc.3 and v0.2.2-rc.4 entries), and the shipped packages @deepseek-ai/dsh-client-ui-context-menu + @deepseek-ai/dsh-client-ui-workspace + @deepseek-ai/dsh-client-ui-primitives",
+    "captureMethod": "cordis_inspect_query over the live runtime: host Service/Event/Config/Tool, client Service/Slots/Builtin/Theme; plus ASAR-aware file reads of the installed package sources and upgrade guides; client registration proven by the live contextMenu.icon / shell.overlay occupant lists",
+    "lastUpgradeDiff": "0.2.2-rc.3 -> 0.2.2-rc.5: no DSH surface this plugin uses changed (the two guides cover web-search defaults and a DeepSeek refusal code). The plugin was still re-audited end to end, which found one real defect of its own: optional primitives were detected with `typeof x === 'function'`, but Modal/Button are forwardRef objects, so the confirmation dialog silently never registered and the code fell back to window.confirm. Detection is now by truthiness, the dialog renders its own overlay when the primitives are absent, and the client posts its wiring to POST /client-status so doctor reports the browser half. Previous entry (0.2.1-rc.2 -> 0.2.2-rc.3): the session menu moved to ctx.contextMenus, the legacy slot became 'rows before the built-in Archive action', action icons became {key, src?} via contextMenu.icon, MenuActionView gained danger/separatorBefore/afterContent, and archiving may now remove a Session's clean worktree."
   },
   "howToRefresh": {
     "principle": "This file is a RECORD, not a contract. The contract is the live inspector surface; re-read it before trusting anything below.",
@@ -198,10 +198,10 @@
       "id": "client-slot:shell.overlay confirm dialog",
       "where": "client",
       "access": "ctx.slots.inject('shell.overlay', () => ctx.slots.register({ name, id, inject }, Dialog))",
-      "expected": "list slot owned by the shell. The inject face provides hooks from bare getSnapshot/subscribe sources (hooks: { pending, status, message } become usePending/useStatus/useMessage) plus plain callbacks. The dialog renders with Modal({open, onClose, closeLabel, title, description, footer}) and Button({variant:'outline', disabled, onClick}) from @deepseek-ai/dsh-client-ui-primitives.",
+      "expected": "list slot owned by the shell. The inject face provides hooks from bare getSnapshot/subscribe sources (hooks: { pending, status, message } become usePending/useStatus/useMessage) plus plain callbacks. The dialog renders with Modal({open, onClose, closeLabel, title, description, footer}) and Button({variant:'outline', disabled, onClick}) from @deepseek-ai/dsh-client-ui-primitives when this build exposes them, and otherwise renders its own scrim/card with native buttons, so the confirmation exists in every build. IMPORTANT: those primitives may be forwardRef/memo objects, so detect them by truthiness, never with `typeof x === 'function'`.",
       "code": "src/client.js: makeConfirmDialog(), OVERLAY_ID = 'delete-conversation-confirm'",
-      "failureMode": "if Modal/Button are missing the plugin confirms through window.confirm() instead; if shell.overlay is renamed the confirmation disappears and must move to the new overlay slot",
-      "observed": "present; same shape as the shipped SessionArchiveConfirmDialog in @deepseek-ai/dsh-client-ui-workspace"
+      "failureMode": "the registration is unconditional: a missing primitive only changes how the dialog looks. If shell.overlay is renamed the confirmation has nowhere to render and must move to the new overlay slot (the client reports dialog=false through /client-status, which doctor shows as client:confirm-dialog).",
+      "observed": "present; registered live (occupant delete-conversation-confirm in shell.overlay); same inject shape as the shipped SessionArchiveConfirmDialog in @deepseek-ai/dsh-client-ui-workspace"
     },
     {
       "id": "client-slot:sidebar.workspaces.session.menu.item (legacy fallback)",
@@ -238,6 +238,15 @@
       "code": "src/index.js: registerRoutes(); src/client.js: ROUTE, REQUEST_HEADERS, fetch call",
       "failureMode": "required for the UI — the row reports HTTP 404/405 with a pointer to the doctor route",
       "observed": "chosen deliberately: DSH's own @Remote needs generated Typert artifacts, which a no-build plugin cannot produce"
+    },
+    {
+      "id": "bridge:client-status",
+      "where": "both",
+      "access": "POST <prefix>/client-status with the same custom header; body {version, contextMenus, dataAction, icon, dialog, primitives, note}",
+      "expected": "fire-and-forget report of what the browser half wired. The Host keeps the last report in memory (it is not persisted) and doctor surfaces it as the optional checks client:data-action and client:confirm-dialog plus a raw clientStatus field. Optional by design: a page that has not loaded since the Host started has nothing to report, so an absent report never fails doctor.",
+      "code": "src/client.js: report(); src/index.js: the client-status route, state.clientStatus, buildDoctorReport()",
+      "failureMode": "diagnostic only — a failed POST changes nothing about the delete flow",
+      "observed": "added in 0.1.8 after an audit found the confirmation dialog could silently fail to register while doctor still reported the plugin healthy"
     },
     {
       "id": "package:dsh-manifest",

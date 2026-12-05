@@ -8,28 +8,28 @@
  *
  * TWO REGISTRATION PATHS, ONE ROW
  *   - DSH 0.2.2 moved the built-in Session actions to the data-driven context menu
- *     service (`ctx.contextMenus`), and re-labelled the old component slot
+ *     service (`ctx.contextMenus`) and re-labelled the old component slot
  *     `sidebar.workspaces.session.menu.item` as "legacy external rows, rendered
  *     before the built-in Archive action". This plugin therefore registers a
- *     **data action** for the `session` target on 0.2.2+ (danger styling, last
- *     position, icon through the keyed `contextMenu.icon` slot) and keeps the
- *     legacy component row only as a fallback for an older build without the
- *     service. The legacy row renders nothing while the data action is active, so
- *     the menu never shows two delete rows.
+ *     **data action** for the `session` target (danger styling, last position, icon
+ *     through the keyed `contextMenu.icon` slot) and keeps the legacy component row
+ *     only as a fallback for a build without the service. The legacy row renders
+ *     nothing while the data action is active, so the menu never shows two rows.
  *   - Selecting the action opens a confirmation dialog registered into
- *     `shell.overlay`, built from the shipped `Modal` + `Button` primitives — the
- *     same shape the shipped archive confirmation uses. Confirming posts to this
- *     plugin's own Host route.
+ *     `shell.overlay`. The dialog uses the shipped `Modal` + `Button` primitives
+ *     when this build exposes them and otherwise renders its own minimal overlay, so
+ *     the confirmation exists in every build — the primitives only decide how it
+ *     looks.
  *
- * Compatibility choices, so a DSH upgrade stays cheap to absorb:
- *   - requires only platform baseline words (`react`,
- *     `@deepseek-ai/dsh-client-ui-primitives`) and reads every service through
- *     `ctx.get(name)` with feature detection;
- *   - every optional piece (context menu service, icon slot, Modal/Button) has a
- *     fallback path, so a renamed seam degrades this row instead of breaking the
- *     page;
- *   - talks to its own Host half over an ordinary HTTP route, because DSH's
- *     `ctx.remote` needs generated Typert artifacts and this plugin has no build.
+ * COMPONENT DETECTION
+ *   React components are often `forwardRef`/`memo` objects, not functions, so every
+ *   optional primitive is detected by truthiness. A `typeof x === 'function'` test
+ *   silently disables the dialog on a build that exposes those objects.
+ *
+ * REPORTING
+ *   After wiring, the client posts what it registered to this plugin's own
+ *   `/client-status` route, so `GET /doctor` reports the browser half too instead of
+ *   only the host seams.
  *
  * Seams used: client `slots`, `contextMenus.register`, the keyed slots
  * `contextMenu.icon` and `shell.overlay`, the `session` context-menu target, and
@@ -45,43 +45,52 @@ window.__ModuleLoader__.load({
     Object.defineProperty(exports, Symbol.toStringTag, { value: 'Module' })
 
     var React = require('react')
-    // Guards: a future build that stops exposing the primitives degrades the row
-    // instead of failing the whole bundle at materialization.
+    // Guards: a build that stops exposing the primitives degrades appearance only.
     var primitives = null
     try {
       primitives = require('@deepseek-ai/dsh-client-ui-primitives') || null
     } catch (error) {
       primitives = null
     }
-    var MenuItemButton = primitives && typeof primitives.MenuItemButton === 'function' ? primitives.MenuItemButton : null
-    var Modal = primitives && typeof primitives.Modal === 'function' ? primitives.Modal : null
-    var Button = primitives && typeof primitives.Button === 'function' ? primitives.Button : null
-    var TrashIcon = primitives && primitives.IconTrashOutlineRegular ? primitives.IconTrashOutlineRegular : null
+    // Truthiness, never typeof: forwardRef/memo exports are objects.
+    var MenuItemButton = primitives ? primitives.MenuItemButton || null : null
+    var Modal = primitives ? primitives.Modal || null : null
+    var Button = primitives ? primitives.Button || null : null
+    var TrashIcon = primitives ? primitives.IconTrashOutlineRegular || null : null
 
     var ROUTE = '/dsh-plugin-delete-conversation'
     var REQUEST_HEADERS = {
       'content-type': 'application/json',
       'x-dsh-plugin-delete-conversation': '1',
     }
-    /** Contribution id for one target family; also the id the catalog lists. */
     var CONTRIBUTION_ID = 'delete-conversation'
     var ACTION_ID = 'delete-session'
-    /** After every shipped Session action (archive is 400 in the 0.2.2 menu). */
+    /** After every shipped Session action. */
     var ACTION_ORDER = 900
     var ICON_KEY = 'dsh-plugin-delete-conversation.delete'
     var OVERLAY_ID = 'delete-conversation-confirm'
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    // Only the legacy fallback row uses this; values mirror the shipped
-    // Menu.module.css row (.item 13px/20px, .itemIcon 14x14, .danger red).
+    var VERSION = '0.1.8'
+    // Only the legacy fallback row and the self-rendered dialog use this; values
+    // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
       '.dsh-delete-conversation-row{display:flex;align-items:center;gap:8px;box-sizing:border-box;width:100%;min-height:30px;padding:4px 8px;border:0;border-radius:var(--dsw-radius-md,6px);background:transparent;font:inherit;font-size:13px;line-height:20px;text-align:left;cursor:pointer;color:var(--dsw-alias-state-error-primary,#e5534b)}' +
       '.dsh-delete-conversation-row:hover:not(:disabled),.dsh-delete-conversation-row:focus-visible:not(:disabled){background:var(--dsw-alias-interactive-bg-hover-danger,rgba(229,83,75,.12));outline:none}' +
       '.dsh-delete-conversation-row:disabled{opacity:.4;cursor:not-allowed}' +
       '.dsh-delete-conversation-icon{display:inline-flex;flex:none;width:14px;height:14px;align-items:center;justify-content:center}' +
       '.dsh-delete-conversation-icon svg{width:14px;height:14px}' +
-      '.dsh-delete-conversation-hint{display:block;white-space:normal;font-size:11px;line-height:15px;opacity:.8;color:var(--dsw-alias-label-caption,inherit)}'
+      '.dsh-delete-conversation-hint{display:block;white-space:normal;font-size:11px;line-height:15px;opacity:.8;color:var(--dsw-alias-label-caption,inherit)}' +
+      '.dsh-delete-conversation-scrim{position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.42)}' +
+      '.dsh-delete-conversation-card{box-sizing:border-box;width:min(460px,calc(100vw - 32px));padding:18px;border-radius:12px;background:var(--dsw-alias-bg-primary,#fff);color:var(--dsw-alias-label-primary,#1f2328);box-shadow:0 12px 32px rgba(0,0,0,.28);font-size:13px;line-height:20px}' +
+      '.dsh-delete-conversation-card h2{margin:0 0 8px;font-size:15px;line-height:22px;font-weight:600}' +
+      '.dsh-delete-conversation-card p{margin:0 0 14px;white-space:normal}' +
+      '.dsh-delete-conversation-card .dsh-delete-conversation-actions{display:flex;gap:8px;justify-content:flex-end}' +
+      '.dsh-delete-conversation-card button{padding:4px 12px;border:1px solid var(--dsw-alias-border-l3,#d0d7de);border-radius:8px;background:transparent;color:inherit;font:inherit;cursor:pointer}' +
+      '.dsh-delete-conversation-card button:disabled{opacity:.5;cursor:not-allowed}' +
+      '.dsh-delete-conversation-card .dsh-delete-conversation-danger{color:var(--dsw-alias-state-error-primary,#e5534b);border-color:currentColor}' +
+      '.dsh-delete-conversation-card .dsh-delete-conversation-failure{margin:0 0 10px;color:var(--dsw-alias-state-error-primary,#e5534b)}'
 
     /* ---------------------------------------------------------------- *
      * helpers
@@ -123,11 +132,7 @@ window.__ModuleLoader__.load({
       })
     }
 
-    /**
-     * A bare `getSnapshot`/`subscribe` source. The renderer turns an inject face's
-     * `hooks: { pending }` into a `usePending(selector)` prop, and it accepts a bare
-     * source like this one, so the dialog needs no store package.
-     */
+    /** A bare `getSnapshot`/`subscribe` source for the renderer's hook props. */
     function createSource(initial) {
       var value = initial
       var listeners = new Set()
@@ -155,7 +160,6 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** Resolve the active locale id without depending on one exact snapshot shape. */
     function localeId(ctx) {
       var candidates = []
       try {
@@ -179,6 +183,10 @@ window.__ModuleLoader__.load({
       return ''
     }
 
+    /**
+     * Read the labels for the active locale. Called per resolve/render rather than
+     * cached at apply time, so switching the UI language updates the row.
+     */
     function labels(ctx) {
       var id = String(localeId(ctx)).toLowerCase()
       var chinese = id === '' || id.indexOf('zh') === 0
@@ -187,7 +195,7 @@ window.__ModuleLoader__.load({
           menu: '删除会话',
           confirmTitle: '删除会话',
           confirmDescription: function (title) {
-            return '「' + title + '」的日志、投影缓存与工作区归属都会被永久删除，无法恢复。'
+            return '「' + title + '」的日志、投影缓存与工作区归属都会被永久删除，无法恢复；若它创建过工作树，干净的工作树会被一并清理（分支保留）。'
           },
           confirm: '删除',
           cancel: '取消',
@@ -196,9 +204,7 @@ window.__ModuleLoader__.load({
           failed: '删除失败',
           deleted: '已删除会话',
           restartHint: '该会话仍在 DSH 内存中，重启 DSH 后从列表消失',
-          confirmPlain: function (title) {
-            return '删除会话「' + title + '」？\n\n日志、投影缓存与工作区归属都会被永久删除，无法恢复。'
-          },
+          busyMenu: '正在删除…',
           armed: '再次点击确认删除',
           idle: '删除会话',
         }
@@ -207,7 +213,7 @@ window.__ModuleLoader__.load({
         menu: 'Delete session',
         confirmTitle: 'Delete session',
         confirmDescription: function (title) {
-          return 'The log, projection cache and workspace membership of “' + title + '” are deleted permanently. This cannot be undone.'
+          return 'The log, projection cache and workspace membership of “' + title + '” are deleted permanently and cannot be restored. A clean worktree created by this session is removed too (its branch is kept).'
         },
         confirm: 'Delete',
         cancel: 'Cancel',
@@ -216,9 +222,7 @@ window.__ModuleLoader__.load({
         failed: 'Delete failed',
         deleted: 'Session deleted',
         restartHint: 'Still held in DSH memory; restart DSH to drop it from the list',
-        confirmPlain: function (title) {
-          return 'Delete session “' + title + '”?\n\nThe log, projection cache and workspace membership are deleted permanently.'
-        },
+        busyMenu: 'Deleting…',
         armed: 'Click again to confirm',
         idle: 'Delete session',
       }
@@ -234,12 +238,11 @@ window.__ModuleLoader__.load({
       document.head.appendChild(tag)
     }
 
-    /** `POST /delete`, always resolving to `{ status, payload }` so callers branch once. */
-    function postDelete(sessionId) {
-      return fetch(ROUTE + '/delete', {
+    function postJson(path, body) {
+      return fetch(ROUTE + path, {
         method: 'POST',
         headers: REQUEST_HEADERS,
-        body: JSON.stringify({ sessionId: sessionId }),
+        body: JSON.stringify(body),
       }).then(
         function (response) {
           return response.json().then(
@@ -257,7 +260,11 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function failureReason(result, text) {
+    var postDelete = function (sessionId) {
+      return postJson('/delete', { sessionId: sessionId })
+    }
+
+    function failureReason(result) {
       if (result.transport !== undefined) return result.transport
       var reason = (result.payload && result.payload.message) || 'HTTP ' + result.status
       if (result.status === 404 || result.status === 405 || result.payload === null) {
@@ -270,57 +277,115 @@ window.__ModuleLoader__.load({
      * confirmation dialog (shell.overlay)
      * ---------------------------------------------------------------- */
 
-    function makeConfirmDialog(text) {
+    function makeConfirmDialog(ctx) {
       return function DeleteConversationDialog(props) {
         var request = props.usePending(function (value) {
           return value
         })
         if (request === null) return null
-        var status = props.useStatus(function (value) {
+        var phase = props.useStatus(function (value) {
           return value
         })
-        var message = props.useMessage(function (value) {
+        var note = props.useMessage(function (value) {
           return value
         })
-        var busy = status === 'busy'
-        var footer = React.createElement(
-          'div',
-          { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end' } },
-          [
-            React.createElement(
-              Button,
-              { key: 'cancel', variant: 'outline', disabled: busy, onClick: props.cancel },
-              text.cancel,
-            ),
-            React.createElement(
-              Button,
-              { key: 'confirm', variant: 'outline', disabled: busy, onClick: props.confirm },
-              text.confirm,
-            ),
-          ],
-        )
-        var body = []
-        if (busy) body.push(React.createElement('div', { key: 'status', role: 'status' }, text.busy))
-        if (message) {
-          body.push(
-            React.createElement(
-              'div',
-              { key: 'failure', role: 'alert', style: { marginTop: '6px', color: 'var(--dsw-alias-state-error-primary, #e5534b)' } },
-              message,
-            ),
+        var text = labels(ctx)
+        var busy = phase === 'busy'
+
+        if (Modal !== null && Button !== null) {
+          var body = []
+          if (busy) body.push(React.createElement('div', { key: 'status', role: 'status' }, text.busy))
+          if (note) {
+            body.push(
+              React.createElement(
+                'div',
+                {
+                  key: 'failure',
+                  role: 'alert',
+                  style: { marginTop: '6px', color: 'var(--dsw-alias-state-error-primary, #e5534b)' },
+                },
+                note,
+              ),
+            )
+          }
+          return React.createElement(
+            Modal,
+            {
+              open: true,
+              onClose: props.cancel,
+              closeLabel: text.close,
+              title: text.confirmTitle,
+              description: text.confirmDescription(request.displayTitle),
+              footer: React.createElement(
+                'div',
+                { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end' } },
+                [
+                  React.createElement(
+                    Button,
+                    { key: 'cancel', variant: 'outline', disabled: busy, onClick: props.cancel },
+                    text.cancel,
+                  ),
+                  React.createElement(
+                    Button,
+                    { key: 'confirm', variant: 'outline', disabled: busy, onClick: props.confirm },
+                    text.confirm,
+                  ),
+                ],
+              ),
+            },
+            body.length === 0 ? null : body,
           )
         }
+
+        // Self-rendered fallback: the confirmation still exists, without primitives.
+        var children = [React.createElement('h2', { key: 'title' }, text.confirmTitle)]
+        children.push(React.createElement('p', { key: 'body' }, text.confirmDescription(request.displayTitle)))
+        if (busy) children.push(React.createElement('p', { key: 'status', role: 'status' }, text.busy))
+        if (note) {
+          children.push(
+            React.createElement('p', { key: 'failure', className: 'dsh-delete-conversation-failure', role: 'alert' }, note),
+          )
+        }
+        children.push(
+          React.createElement(
+            'div',
+            { key: 'actions', className: 'dsh-delete-conversation-actions' },
+            [
+              React.createElement(
+                'button',
+                { key: 'cancel', type: 'button', disabled: busy, onClick: props.cancel },
+                text.cancel,
+              ),
+              React.createElement(
+                'button',
+                {
+                  key: 'confirm',
+                  type: 'button',
+                  className: 'dsh-delete-conversation-danger',
+                  disabled: busy,
+                  onClick: props.confirm,
+                },
+                text.confirm,
+              ),
+            ],
+          ),
+        )
         return React.createElement(
-          Modal,
-          {
-            open: true,
-            onClose: props.cancel,
-            closeLabel: text.close,
-            title: text.confirmTitle,
-            description: text.confirmDescription(request.displayTitle),
-            footer: footer,
-          },
-          body.length === 0 ? null : body,
+          'div',
+          { className: 'dsh-delete-conversation-scrim', role: 'presentation', onClick: props.cancel },
+          React.createElement(
+            'div',
+            {
+              className: 'dsh-delete-conversation-card',
+              role: 'dialog',
+              'aria-modal': 'true',
+              'aria-label': text.confirmTitle,
+              onClick: function (event) {
+                if (event && typeof event.stopPropagation === 'function') event.stopPropagation()
+              },
+            },
+            children,
+          ),
         )
       }
     }
@@ -329,8 +394,9 @@ window.__ModuleLoader__.load({
      * legacy component row (DSH builds without ctx.contextMenus)
      * ---------------------------------------------------------------- */
 
-    function makeLegacyRow(text) {
+    function makeLegacyRow(ctx, isDataActive) {
       return function DeleteConversationRow(props) {
+        var text = labels(ctx)
         var sessionId = props.sessionId
         var displayTitle = props.displayTitle || sessionId || ''
         var armed = React.useState(false)
@@ -377,11 +443,11 @@ window.__ModuleLoader__.load({
               return
             }
             phase[1]('error')
-            message[1](failureReason(result, text))
+            message[1](failureReason(result))
           })
         }
 
-        if (props.__dataActive === true) return null
+        if (isDataActive()) return null
         var label = phase[0] === 'busy' ? text.busy : phase[0] === 'error' ? text.failed : armed[0] ? text.armed : text.idle
         var icon = TrashIcon !== null ? React.createElement(TrashIcon, { size: 14 }) : null
         var hint =
@@ -420,14 +486,32 @@ window.__ModuleLoader__.load({
     exports.inject = ['slots']
 
     exports.apply = function apply(ctx) {
-      var text = labels(ctx)
       ensureStyles()
 
-      // One dialog state for the whole page: at most one confirmation is pending.
       var pending = createSource(null)
       var status = createSource('idle')
       var message = createSource('')
       var dataActive = { value: false }
+      var dialogReady = { value: false }
+      var iconReady = { value: false }
+      var lastReport = ''
+
+      /** Publish the browser half's wiring to the Host, so doctor covers both halves. */
+      var report = function (note) {
+        var payload = {
+          version: VERSION,
+          contextMenus: typeof ctx.get('contextMenus') === 'object' && ctx.get('contextMenus') !== null,
+          dataAction: dataActive.value,
+          icon: iconReady.value,
+          dialog: dialogReady.value,
+          primitives: { menuItem: MenuItemButton !== null, modal: Modal !== null, button: Button !== null, trash: TrashIcon !== null },
+          note: note || '',
+        }
+        var fingerprint = JSON.stringify(payload)
+        if (fingerprint === lastReport) return
+        lastReport = fingerprint
+        postJson('/client-status', payload).then(function () {}, function () {})
+      }
 
       var settle = function () {
         pending.set(null)
@@ -448,6 +532,7 @@ window.__ModuleLoader__.load({
 
       var runDelete = function (request) {
         if (request === null) return
+        var text = labels(ctx)
         status.set('busy')
         message.set('')
         postDelete(request.sessionId).then(function (result) {
@@ -458,7 +543,7 @@ window.__ModuleLoader__.load({
             return
           }
           status.set('error')
-          message.set(failureReason(result, text))
+          message.set(failureReason(result))
         })
       }
 
@@ -474,15 +559,16 @@ window.__ModuleLoader__.load({
 
       var requestConfirm = function (sessionId, displayTitle) {
         var request = { sessionId: sessionId, displayTitle: displayTitle || sessionId }
-        if (Modal !== null && Button !== null) {
+        if (dialogReady.value) {
           status.set('idle')
           message.set('')
           pending.set(request)
           return
         }
-        // No dialog primitive in this build: fall back to the platform confirmation.
+        // No overlay slot in this build: keep a confirmation, via the platform dialog.
         if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-          if (!window.confirm(text.confirmPlain(request.displayTitle))) return
+          var text = labels(ctx)
+          if (!window.confirm(text.confirmTitle + '\n\n' + text.confirmDescription(request.displayTitle))) return
           runDelete(request)
           return
         }
@@ -495,15 +581,16 @@ window.__ModuleLoader__.load({
         if (menus === null || typeof menus !== 'object' || typeof menus.register !== 'function') return
         dataActive.value = true
 
-        ctx.effect(function () {
-          return menus.register({
-            id: CONTRIBUTION_ID,
-            target: 'session',
-            order: ACTION_ORDER,
-            resolve: function (value) {
-              if (value === null || typeof value !== 'object' || typeof value.sessionId !== 'string') return []
-              return [
-                {
+        try {
+          ctx.effect(function () {
+            return menus.register({
+              id: CONTRIBUTION_ID,
+              target: 'session',
+              order: ACTION_ORDER,
+              resolve: function (value) {
+                if (value === null || typeof value !== 'object' || typeof value.sessionId !== 'string') return []
+                var text = labels(ctx)
+                var action = {
                   id: ACTION_ID,
                   label: text.menu,
                   icon: { key: ICON_KEY },
@@ -514,36 +601,52 @@ window.__ModuleLoader__.load({
                   run: function () {
                     requestConfirm(value.sessionId, value.displayTitle)
                   },
-                },
-              ]
-            },
+                }
+                // While one deletion is running, the row says so and refuses a second.
+                if (status.getSnapshot() === 'busy') {
+                  action.disabled = true
+                  action.label = text.busy
+                }
+                return [action]
+              },
+            })
           })
-        })
+        } catch (error) {
+          console.error('[dsh-plugin-delete-conversation] contextMenus.register failed:', error)
+          report('contextMenus.register failed: ' + String((error && error.message) || error))
+        }
 
         ctx.slots.inject('contextMenu.icon', function () {
-          return ctx.slots.register({ name: 'contextMenu.icon', key: ICON_KEY }, function DeleteGlyph() {
+          iconReady.value = true
+          var registration = ctx.slots.register({ name: 'contextMenu.icon', key: ICON_KEY }, function DeleteGlyph() {
             return TrashIcon === null ? null : React.createElement(TrashIcon, { size: 14 })
           })
+          report('icon registered')
+          return registration
         })
 
-        if (Modal !== null && Button !== null) {
-          ctx.slots.inject('shell.overlay', function () {
-            return ctx.slots.register(
-              {
-                name: 'shell.overlay',
-                id: OVERLAY_ID,
-                inject: function () {
-                  return {
-                    hooks: { pending: pending, status: status, message: message },
-                    confirm: confirm,
-                    cancel: cancel,
-                  }
-                },
+        ctx.slots.inject('shell.overlay', function () {
+          var registration = ctx.slots.register(
+            {
+              name: 'shell.overlay',
+              id: OVERLAY_ID,
+              order: 500,
+              inject: function () {
+                return {
+                  hooks: { pending: pending, status: status, message: message },
+                  confirm: confirm,
+                  cancel: cancel,
+                }
               },
-              makeConfirmDialog(text),
-            )
-          })
-        }
+            },
+            makeConfirmDialog(ctx),
+          )
+          dialogReady.value = true
+          report('dialog registered')
+          return registration
+        })
+
+        report('data action registered')
       }
 
       var menus = ctx.get('contextMenus')
@@ -558,15 +661,16 @@ window.__ModuleLoader__.load({
             '[dsh-plugin-delete-conversation] the slots service no longer looks like {inject, register}; ' +
               'see the dsh-plugin-delete-conversation skill and GET ' + ROUTE + '/doctor',
           )
+          report('slots service shape changed')
           return
         }
         slots.inject(LEGACY_SLOT, function () {
-          var Row = makeLegacyRow(text)
-          var Guarded = function GuardedLegacyRow(props) {
-            if (dataActive.value) return null
-            return React.createElement(Row, props)
-          }
-          return slots.register({ name: LEGACY_SLOT, id: CONTRIBUTION_ID, order: LEGACY_ROW_ORDER }, Guarded)
+          var Row = makeLegacyRow(ctx, function () {
+            return dataActive.value
+          })
+          var registration = slots.register({ name: LEGACY_SLOT, id: CONTRIBUTION_ID, order: LEGACY_ROW_ORDER }, Row)
+          report('legacy row registered (fallback)')
+          return registration
         })
       })
     }

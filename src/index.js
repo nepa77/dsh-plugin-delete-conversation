@@ -51,8 +51,8 @@ const path = require('node:path')
 
 const PACKAGE_NAME = 'dsh-plugin-delete-conversation'
 const ROUTE_PREFIX = '/dsh-plugin-delete-conversation'
-const VERSION = '0.1.7'
-const ADAPTED_FOR = 'DSH 0.2.2-rc.3 (desktop profile)'
+const VERSION = '0.1.8'
+const ADAPTED_FOR = 'DSH 0.2.2-rc.5 (desktop profile)'
 /**
  * A custom header cannot be set by a cross-origin page without a CORS preflight,
  * and this route never approves one, so drive-by web pages cannot reach it.
@@ -248,7 +248,28 @@ async function buildDoctorReport(ctx, state) {
     'layout:session-dir',
     'info',
     state.layoutVerified,
-    'expected layout <root>/<projectKey(cwd)>/<sessionId>/session.v*.jsonl[.zstd] —set to true once a delete has located a real session directory',
+    'expected layout <root>/<projectKey(cwd)>/<sessionId>/session.v*.jsonl[.zstd] — set to true once a delete has located a real session directory',
+  )
+
+  // The browser half reports what it wired through POST /client-status. Optional:
+  // a page that has not loaded since the Host started has nothing to report yet.
+  const clientStatus = state.clientStatus
+  const reported = clientStatus !== undefined
+  check(
+    'client:data-action',
+    'optional',
+    reported && clientStatus.dataAction === true,
+    reported
+      ? `browser report at ${new Date(clientStatus.at).toISOString()}: dataAction=${Boolean(clientStatus.dataAction)} contextMenus=${Boolean(clientStatus.contextMenus)}`
+      : `no browser report yet — load the Web UI once; the client posts its wiring to POST ${ROUTE_PREFIX}/client-status`,
+  )
+  check(
+    'client:confirm-dialog',
+    'optional',
+    reported && clientStatus.dialog === true,
+    reported
+      ? `dialog=${Boolean(clientStatus.dialog)} icon=${Boolean(clientStatus.icon)} primitives=${JSON.stringify(clientStatus.primitives ?? {})}`
+      : 'no browser report yet',
   )
 
   const required = checks.filter((entry) => entry.level === 'required')
@@ -258,6 +279,7 @@ async function buildDoctorReport(ctx, state) {
     adaptedFor: ADAPTED_FOR,
     dshHome: state.dshHome,
     sessionsRoots: state.sessionsRoots,
+    clientStatus: clientStatus ?? null,
     ok: required.every((entry) => entry.ok),
     requiredFailures: required.filter((entry) => !entry.ok).map((entry) => entry.id),
     checks,
@@ -661,7 +683,46 @@ function registerRoutes(ctx, state) {
         ),
     )
 
-    ctx.logger?.info?.(`[${PACKAGE_NAME}] routes ready: GET ${ROUTE_PREFIX}/doctor, POST ${ROUTE_PREFIX}/delete`)
+    guard(
+      'client-status',
+      () =>
+        ctx.effect(() =>
+          webServer.register({
+            kind: 'exact',
+            path: `${ROUTE_PREFIX}/client-status`,
+            handler: (request, response) =>
+              respond(response, async () => {
+                const header = safeGet(() => request.headers?.[REQUIRED_HEADER], undefined)
+                if (typeof header !== 'string' || header.length === 0) {
+                  throw codedError('forbidden', `missing ${REQUIRED_HEADER} header`)
+                }
+                const body = await readJsonBody(request)
+                const primitives = body !== null && typeof body.primitives === 'object' && body.primitives !== null ? body.primitives : {}
+                const report = {
+                  at: Date.now(),
+                  version: typeof body?.version === 'string' ? body.version : undefined,
+                  contextMenus: body?.contextMenus === true,
+                  dataAction: body?.dataAction === true,
+                  icon: body?.icon === true,
+                  dialog: body?.dialog === true,
+                  primitives,
+                  note: typeof body?.note === 'string' ? body.note : '',
+                }
+                state.clientStatus = report
+                if (!report.dataAction || !report.dialog) {
+                  ctx.logger?.warn?.(
+                    `[${PACKAGE_NAME}] browser half reported incomplete wiring: ${JSON.stringify(report)}`,
+                  )
+                }
+                return { ok: true, recorded: report }
+              }),
+          }),
+        ),
+    )
+
+    ctx.logger?.info?.(
+      `[${PACKAGE_NAME}] routes ready: GET ${ROUTE_PREFIX}/doctor, POST ${ROUTE_PREFIX}/delete, POST ${ROUTE_PREFIX}/client-status`,
+    )
   })
 }
 
@@ -721,6 +782,8 @@ function apply(ctx) {
     sessionsRoots: [path.join(dshHome, 'sessions')],
     layoutVerified: false,
     routesRegistered: false,
+    /** Last `POST /client-status` body: what the browser half wired, or undefined. */
+    clientStatus: undefined,
   }
 
   resolveSessionsRoots(ctx, dshHome)

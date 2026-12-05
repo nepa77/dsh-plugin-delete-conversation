@@ -396,13 +396,39 @@ process.stdout.write('doctor report\n')
   assert.deepEqual(report.requiredFailures, [])
   assert.ok(report.checks.length > 8, 'the report must cover every seam')
 
+  // The browser half posts what it wired; doctor must surface it without letting an
+  // absent report fail the required set.
+  const clientChecks = report.checks.filter((entry) => entry.id.startsWith('client:'))
+  assert.equal(clientChecks.length, 2, 'doctor reports both client-side checks')
+  assert.ok(clientChecks.every((entry) => entry.level === 'optional'), 'a missing browser report is not a failure')
+  assert.equal(report.clientStatus, null)
+
+  const withClient = fakeState(fixture)
+  withClient.clientStatus = {
+    at: Date.now(),
+    version: 'test',
+    contextMenus: true,
+    dataAction: true,
+    icon: true,
+    dialog: true,
+    primitives: { menuItem: true, modal: true, button: true, trash: true },
+    note: '',
+  }
+  const reported = await plugin.buildDoctorReport(complete.ctx, withClient)
+  const dataAction = reported.checks.find((entry) => entry.id === 'client:data-action')
+  const dialog = reported.checks.find((entry) => entry.id === 'client:confirm-dialog')
+  assert.equal(dataAction.ok, true, 'a browser report turns the client check green')
+  assert.equal(dialog.ok, true)
+  assert.equal(reported.ok, true)
+
   const broken = makeHost({ ...fixture, names: ['sessions'] })
   const brokenReport = await plugin.buildDoctorReport(broken.ctx, fakeState(fixture))
   assert.equal(brokenReport.ok, false)
   assert.ok(brokenReport.requiredFailures.includes('workspaceRegistry.archiveSession'))
   assert.ok(brokenReport.requiredFailures.includes('webServer.register'))
+
   await rm(fixture.home, { recursive: true, force: true })
-  ok('healthy report passes; a missing seam is named')
+  ok('healthy report passes; a missing seam is named; the browser report is optional but surfaced')
 }
 
 process.stdout.write('shipped SKILL.md is present and parseable as frontmatter + body\n')

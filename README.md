@@ -14,7 +14,8 @@ Harness 本身只提供归档：归档会把会话移出列表，但完整保留
 | 最后一项（本插件） | **红色垃圾桶图标 + 删除会话**（上方有一条分组分隔线） |
 
 - 这一项以 Harness 自己的**右键菜单动作**注册（`ctx.contextMenus` 的 `session` 目标，`danger: true`、`separatorBefore: true`，排在所有内置动作之后），图标通过 keyed Slot `contextMenu.icon` 渲染 `IconTrashOutlineRegular`，因此红字、红色悬停与分隔线都跟随主题。
-- **选中后先弹确认框**（Harness 自带的 `Modal` + `Button`），写明标题与后果；确认才真正执行，取消不做任何改动。删除失败时确认框保留并显示原因。
+- **选中后先弹确认框**，写明会话标题与后果；确认才真正执行，取消不做任何改动。确认框使用 Harness 自带的 `Modal` + `Button` 渲染；如果某个版本的界面原语不可用，插件会用自带的同形弹窗，确认这一步永远存在。删除失败时确认框保留并显示原因。
+- 一个删除正在进行时，菜单项会显示「正在删除…」并暂时不可点，避免重复触发。
 - 在没有 `ctx.contextMenus` 的旧版 Harness 上，插件自动退回旧式组件行（同一行、同样的红色与图标，点两次确认），功能不丢失。
 
 ## 删除范围
@@ -123,6 +124,8 @@ curl.exe -s http://127.0.0.1:<端口>/dsh-plugin-delete-conversation/doctor
 ```
 
 `requiredFailures` 为空，表示这台机器上的功能完整。
+
+体检覆盖两半：宿主侧的依赖面由插件自己检查；浏览器半边在页面加载后把"注册了什么"（会话动作、图标、确认框、可用的界面原语）POST 到 `/dsh-plugin-delete-conversation/client-status`，doctor 把它显示为 `client:data-action` 与 `client:confirm-dialog` 两条 `optional` 检查与原始 `clientStatus` 字段。浏览器还没加载过时这两条为空，不影响 `ok`。
 
 ### 证明删干净了
 

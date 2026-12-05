@@ -71,6 +71,17 @@ if ($doctor.text.StartsWith('{')) {
     if ($entry.level -eq 'required') { Check "  $($entry.id)" $entry.ok $entry.detail }
   }
   Write-Host "  version=$($report.version) dshHome=$($report.dshHome)"
+
+  # The browser half posts what it wired; a page that has not loaded since the Host
+  # started has nothing to report, so absence is reported as a skip.
+  $clientStatus = $report.clientStatus
+  if ($null -eq $clientStatus) {
+    Write-Host '  skip  no browser report yet (open the Web UI once)'
+  } else {
+    Check 'browser half registered the session action' ($clientStatus.dataAction -eq $true) (($clientStatus | ConvertTo-Json -Compress))
+    Check 'browser half registered the confirmation dialog' ($clientStatus.dialog -eq $true) ''
+    Check 'browser half registered the action icon' ($clientStatus.icon -eq $true) ''
+  }
 }
 
 Section 'route guards'
