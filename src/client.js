@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '0.2.7'
+    var VERSION = '0.2.8'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -272,6 +272,7 @@ window.__ModuleLoader__.load({
           scopeOtherEmpty: '没有其他残留',
           scopeOtherNote: '只删除未被其它会话引用的附件；子会话会连同它自己的数据一起删除',
           scopeError: '读取删除范围失败：',
+          scopeOneShot: '会话数据必删；未勾选的范围会留在磁盘上，之后需要手动删除（本会话删除后无法再通过本插件处理）',
           blockedNoCwd: '该会话没有记录工作目录',
           blockedMissing: '工作目录不存在或已被删除',
           blockedRoot: '拒绝删除文件系统根目录',
@@ -342,6 +343,7 @@ window.__ModuleLoader__.load({
         scopeOtherEmpty: 'No other leftovers',
         scopeOtherNote: 'Only attachment objects no other session references are removed; subagent sessions are deleted with their own data',
         scopeError: 'Could not read the delete scope: ',
+        scopeOneShot: 'Session data is always deleted; unchecked scopes stay on disk and must be removed manually afterwards (this plugin cannot reach them once the session is gone)',
         blockedNoCwd: 'This session records no working directory',
         blockedMissing: 'The working directory does not exist',
         blockedRoot: 'Refusing to delete a filesystem root',
@@ -748,7 +750,7 @@ window.__ModuleLoader__.load({
           ),
         )
 
-        var scopeSection = React.createElement(          'div',
+        var scopeSection = React.createElement('div',
           { key: 'scope', style: { marginTop: '10px' } },
           [
             React.createElement(
@@ -757,6 +759,13 @@ window.__ModuleLoader__.load({
               text.scopeTitle,
             ),
             React.createElement('div', { key: 'rows' }, rows),
+            // Deletion is one-shot: the session data always goes, so an unchecked
+            // scope cannot be revisited afterwards.
+            React.createElement(
+              'div',
+              { key: 'one-shot', style: { marginTop: '6px', fontSize: '11px', lineHeight: '16px', opacity: 0.65 } },
+              text.scopeOneShot,
+            ),
             scopeError
               ? React.createElement(
                   'div',
