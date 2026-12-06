@@ -461,6 +461,7 @@ process.stdout.write('delete scope: produced files are listed from the log and d
   assert.equal(report.workdir.blocked, null)
   assert.equal(report.producedFiles.state, 'listed', 'a write tool call and an attachment name both count')
   assert.deepEqual(report.producedFiles.files.map((file) => path.basename(file.path)), ['report.xlsx'])
+  assert.deepEqual(report.producedFiles.files.map((file) => file.group), ['process'])
 
   const result = await plugin.deleteConversation(ctx, fakeState(fixture), SESSION_ID, {
     scope: { producedFiles: true },
@@ -683,6 +684,40 @@ process.stdout.write('delete scope: a shared workdir still lists produced files\
   await rm(work, { recursive: true, force: true })
   await rm(fixture.home, { recursive: true, force: true })
   ok('shared workdir: directory refused, produced files still listed')
+}
+
+process.stdout.write('delete scope: per-file selection and deliverable/process grouping\n')
+{
+  const work = await mkdtemp(path.join(tmpdir(), 'dsh-delete-work-'))
+  const deliverable = path.join(work, 'report.xlsx')
+  const tooling = path.join(work, 'make.py')
+  const forged = path.join(work, '..', 'outside.txt')
+  await writeFile(deliverable, 'd')
+  await writeFile(tooling, 't')
+
+  const fixture = await makeHome()
+  const { ctx, state } = makeHost(fixture)
+  state.persistence[SESSION_ID] = { cwd: work }
+  state.eventsById[SESSION_ID] = [
+    { seq: 0, type: 'tool/call', data: { name: 'present', arguments: JSON.stringify({ file_path: deliverable }) } },
+    { seq: 1, type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: tooling }) } },
+  ]
+
+  const report = await plugin.buildScopeReport(ctx, fakeState(fixture), SESSION_ID)
+  const byName = Object.fromEntries(report.producedFiles.files.map((file) => [path.basename(file.path), file.group]))
+  assert.equal(byName['report.xlsx'], 'deliverable', 'a presented file is a deliverable')
+  assert.equal(byName['make.py'], 'process', 'a written script is a working file')
+
+  const result = await plugin.deleteConversation(ctx, fakeState(fixture), SESSION_ID, {
+    scope: { producedFiles: true, producedPaths: [deliverable, forged] },
+  })
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.removed.producedFiles.map((entry) => path.basename(entry)), ['report.xlsx'])
+  assert.equal(await exists(deliverable), false, 'the selected deliverable is gone')
+  assert.equal(await exists(tooling), true, 'the unselected script stays')
+  await rm(work, { recursive: true, force: true })
+  await rm(fixture.home, { recursive: true, force: true })
+  ok('per-file selection: only selected paths deleted, a forged path is ignored')
 }
 
 process.stdout.write('doctor report\n')

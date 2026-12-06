@@ -51,7 +51,7 @@ const path = require('node:path')
 
 const PACKAGE_NAME = 'dsh-plugin-delete-conversation'
 const ROUTE_PREFIX = '/dsh-plugin-delete-conversation'
-const VERSION = '0.2.3'
+const VERSION = '0.2.4'
 const ADAPTED_FOR = 'DSH 0.2.2-rc.5 (desktop profile)'
 /**
  * A custom header cannot be set by a cross-origin page without a CORS preflight,
@@ -323,7 +323,14 @@ function extractProducedFiles(events, cwd) {
       collectArgumentPaths(parsed, raw)
       for (const value of raw) {
         const absolute = absoluteFrom(value, cwd)
-        if (absolute !== undefined) collected.set(normalizeForCompare(absolute), { path: absolute, source: `tool:${name}` })
+        if (absolute !== undefined) {
+          collected.set(normalizeForCompare(absolute), {
+            path: absolute,
+            source: `tool:${name}`,
+            // `present` shows the file to the user; other writers are tooling.
+            group: /present/i.test(name) ? 'deliverable' : 'process',
+          })
+        }
       }
       continue
     }
@@ -335,7 +342,7 @@ function extractProducedFiles(events, cwd) {
       const name = block.attachment?.name
       if (typeof name !== 'string' || name.length === 0 || cwd === undefined) continue
       const absolute = path.resolve(cwd, name)
-      attachCandidates.push({ path: absolute, source: 'attachment' })
+      attachCandidates.push({ path: absolute, source: 'attachment', group: 'deliverable' })
     }
   }
   for (const candidate of attachCandidates) {
@@ -357,7 +364,12 @@ async function resolveProducedFiles(candidates, cwd, limit = 500) {
     seen.add(key)
     const info = await fs.stat(candidate.path).catch(() => undefined)
     if (!info?.isFile()) continue
-    files.push({ path: candidate.path, bytes: info.size, source: candidate.source })
+    files.push({
+      path: candidate.path,
+      bytes: info.size,
+      source: candidate.source,
+      group: candidate.group === 'deliverable' ? 'deliverable' : 'process',
+    })
   }
   return files.sort((left, right) => left.path.localeCompare(right.path))
 }
@@ -1038,7 +1050,15 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
       removed.workdir = { path: report.workdir.path, deleted: false, renamedTo: renamed }
     } else if (wantsProduced) {
       if (report.producedFiles.state === 'listed') {
-        producedPlan = report.producedFiles.files
+        // The browser may narrow the list; only paths the Host itself derived are
+        // ever deletable, so a forged path is ignored instead of trusted.
+        const wanted = Array.isArray(options?.scope?.producedPaths)
+          ? new Set(options.scope.producedPaths.map((entry) => normalizeForCompare(String(entry))))
+          : null
+        producedPlan =
+          wanted === null
+            ? report.producedFiles.files
+            : report.producedFiles.files.filter((file) => wanted.has(normalizeForCompare(file.path)))
       } else {
         warnings.push(`no produced files could be listed (${report.producedFiles.note ?? report.producedFiles.state})`)
       }
