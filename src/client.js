@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '0.2.0'
+    var VERSION = '0.2.1'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -245,6 +245,22 @@ window.__ModuleLoader__.load({
           },
           scopeProducedNone: '会话记录里没有可解析的写入路径',
           scopeProducedUnavailable: '无法读取会话记录',
+          scopeOther: '其他',
+          scopeOtherDetail: function (attachments, bytes, subagents, schedules) {
+            return (
+              '会话附件 ' +
+              attachments +
+              ' 个' +
+              (bytes ? '（' + bytes + '）' : '') +
+              ' · 子会话 ' +
+              subagents +
+              ' 个 · 定时任务 ' +
+              schedules +
+              ' 个'
+            )
+          },
+          scopeOtherEmpty: '没有其他残留',
+          scopeOtherNote: '只删除未被其它会话引用的附件；子会话会连同它自己的数据一起删除',
           scopeError: '读取删除范围失败：',
           blockedNoCwd: '该会话没有记录工作目录',
           blockedMissing: '工作目录不存在或已被删除',
@@ -291,6 +307,20 @@ window.__ModuleLoader__.load({
         },
         scopeProducedNone: 'The session log names no writable file paths',
         scopeProducedUnavailable: 'The session log could not be read',
+        scopeOther: 'Other',
+        scopeOtherDetail: function (attachments, bytes, subagents, schedules) {
+          return (
+            'attachment objects: ' +
+            attachments +
+            (bytes ? ' (' + bytes + ')' : '') +
+            ' · subagent sessions: ' +
+            subagents +
+            ' · scheduled tasks: ' +
+            schedules
+          )
+        },
+        scopeOtherEmpty: 'No other leftovers',
+        scopeOtherNote: 'Only attachment objects no other session references are removed; subagent sessions are deleted with their own data',
         scopeError: 'Could not read the delete scope: ',
         blockedNoCwd: 'This session records no working directory',
         blockedMissing: 'The working directory does not exist',
@@ -408,7 +438,7 @@ window.__ModuleLoader__.load({
         var withDir = canWorkdir && choice.workingDirectory === true
         var withFiles = canProduced && !withDir && choice.producedFiles === true
         var set = function (patch) {
-          props.setChoice(Object.assign({ workingDirectory: false, producedFiles: false }, choice, patch))
+          props.setChoice(Object.assign({ workingDirectory: false, producedFiles: false, extras: false }, choice, patch))
         }
 
         var rows = []
@@ -560,8 +590,66 @@ window.__ModuleLoader__.load({
           ),
         )
 
-        var scopeSection = React.createElement(
-          'div',
+        // 4. everything else, merged into one option: attachment objects,
+        //    subagent sessions and scheduled tasks.
+        var extras = scope !== null && typeof scope === 'object' && scope.extras !== null ? scope.extras : null
+        var attachmentCount = extras !== null && extras.attachments ? Number(extras.attachments.count) || 0 : 0
+        var attachmentBytes = extras !== null && extras.attachments ? formatBytes(extras.attachments.bytes) : ''
+        var subagentCount = extras !== null && Array.isArray(extras.subagents) ? extras.subagents.length : 0
+        var scheduleCount = extras !== null && extras.schedules ? Number(extras.schedules.count) || 0 : 0
+        var extrasTotal = attachmentCount + subagentCount + scheduleCount
+        var withExtras = extrasTotal > 0 && choice.extras === true
+        rows.push(
+          React.createElement(
+            'label',
+            {
+              key: 'extras',
+              style: {
+                display: 'flex',
+                gap: '8px',
+                alignItems: 'flex-start',
+                padding: '4px 0',
+                cursor: extrasTotal > 0 && !busy ? 'pointer' : 'not-allowed',
+                opacity: extrasTotal > 0 ? 1 : 0.6,
+              },
+            },
+            [
+              React.createElement('input', {
+                key: 'box',
+                type: 'checkbox',
+                checked: withExtras,
+                disabled: extrasTotal === 0 || busy,
+                onChange: function () {
+                  set({ extras: !withExtras })
+                },
+                style: { marginTop: '2px' },
+              }),
+              React.createElement('span', { key: 'copy', style: { display: 'block', fontSize: '13px', lineHeight: '20px', flex: 1 } }, [
+                React.createElement('span', { key: 'label' }, text.scopeOther),
+                React.createElement(
+                  'span',
+                  { key: 'detail', style: { display: 'block', fontSize: '11px', lineHeight: '16px', opacity: 0.75 } },
+                  scope === null
+                    ? scopeLoading
+                      ? text.scopeLoading
+                      : ''
+                    : extrasTotal === 0
+                      ? text.scopeOtherEmpty
+                      : text.scopeOtherDetail(attachmentCount, attachmentBytes, subagentCount, scheduleCount),
+                ),
+                withExtras
+                  ? React.createElement(
+                      'span',
+                      { key: 'note', style: { display: 'block', fontSize: '11px', lineHeight: '16px', opacity: 0.7 } },
+                      text.scopeOtherNote,
+                    )
+                  : null,
+              ]),
+            ],
+          ),
+        )
+
+        var scopeSection = React.createElement(          'div',
           { key: 'scope', style: { marginTop: '10px' } },
           [
             React.createElement(
@@ -925,6 +1013,7 @@ window.__ModuleLoader__.load({
           scope: {
             workingDirectory: Boolean(selected && selected.workingDirectory),
             producedFiles: Boolean(selected && selected.producedFiles),
+            extras: Boolean(selected && selected.extras),
           },
         }).then(function (result) {
           if (result.payload && result.payload.ok) {
@@ -959,7 +1048,7 @@ window.__ModuleLoader__.load({
         if (dialogReady.value) {
           status.set('idle')
           message.set('')
-          choice.set({ workingDirectory: false, producedFiles: false })
+          choice.set({ workingDirectory: false, producedFiles: false, extras: false })
           pending.set(request)
           loadScope(sessionId)
           return

@@ -1,6 +1,6 @@
 {
   "plugin": "dsh-plugin-delete-conversation",
-  "pluginVersion": "0.2.0",
+  "pluginVersion": "0.2.1",
   "adaptedFor": {
     "capturedAt": "2026-12-06",
     "dshBuild": "DSH desktop nightly (profile 'desktop'), captured from the live inspector surface of the running Host and Client plus the installed upgrade guide",
@@ -117,10 +117,28 @@
       "id": "sessionPersistence.open + list",
       "where": "host",
       "access": "ctx.get('sessionPersistence').open(sessionId, 'read') → handle.read(offset, length); ctx.get('sessionPersistence').list()",
-      "expected": "read() returns {eventState, events} where offset is an event index; `tool/call` events carry {name, arguments: JSON string}; `assistant/message` content blocks include {type:'file'|'image', attachment:{attachmentId,name,bytes}}. list() returns snapshots whose header.cwd identifies the session's working directory. Reading never takes write ownership, so it works while the session is live.",
-      "code": "src/index.js: readSessionEvents(), extractProducedFiles(), findSessionsSharingCwd(), buildScopeReport()",
-      "failureMode": "optional — when open/list are unusable the delete-scope report degrades: produced files show 'unavailable', and a shared working directory cannot be ruled out (so the directory option stays refused). Neither blocks deleting session data.",
-      "observed": "present; used instead of decoding session.v4.jsonl.zstd, which is append-only MULTI-FRAME zstd (a single-shot decompress reads only the first frame — a trap that produced a wrong 'no such file in the log' conclusion once)"
+      "expected": "read() returns {eventState, events} where offset is an event index; `tool/call` events carry {name, arguments: JSON string}; `assistant/message` content blocks include {type:'file'|'image', attachment:{attachmentId,name,bytes}}. list() returns snapshots whose header.cwd identifies the session's working directory, header.parentSession links a subagent to its parent (verified live: first log line is the header, e.g. {\"version\":4,\"id\":…,\"cwd\":…,\"parentSession\":\"session-…\",\"origin\":\"subagent\",\"delegationDepth\":1}), and header.origin is 'subagent' for child sessions. Reading never takes write ownership, so it works while the session is live.",
+      "code": "src/index.js: readSessionEvents(), extractProducedFiles(), findSessionsSharingCwd(), listChildSessions(), collectAttachmentRefs(), buildScopeReport()",
+      "failureMode": "optional — when open/list are unusable the delete-scope report degrades: produced files show 'unavailable', a shared working directory cannot be ruled out (so the directory option stays refused), and subagent/attachment attribution is skipped. Neither blocks deleting session data.",
+      "observed": "present; used instead of decoding session.v4.jsonl.zstd, which is append-only MULTI-FRAME zstd (a single-shot decompress reads only the first frame — a trap that produced a wrong 'no such file in the log' conclusion once). The reference scan for shared attachments does use a multi-frame decode (readSessionLogText) because it only needs substring membership."
+    },
+    {
+      "id": "attachments.fileHostPath",
+      "where": "host",
+      "access": "ctx.get('attachments').fileHostPath(ref) / imageHostPath(ref); fallback path derivation",
+      "expected": "An attachment ref is {attachmentId:'sha256:<64 hex>', name, bytes}; the host object lives at <dshHome>/attachments/v1/objects/<hex[0..2]>/<hex> (verified on disk). No delete, list, or refcount API exists — the service is immutable and content-addressed, so this plugin only removes an object after proving no other stored Session references its id.",
+      "code": "src/index.js: attachmentObjectPath(), removeAttachmentObjects(), findSharedAttachmentIds()",
+      "failureMode": "optional — if fileHostPath is absent the derived path is used; if neither works the object is reported as skipped instead of guessed",
+      "observed": "present; layout confirmed against 357 real objects (137.8 MB) and a live session id"
+    },
+    {
+      "id": "domain:schedule",
+      "where": "host",
+      "access": "ctx.get('storageDomain').get('schedule').table('tasks')",
+      "expected": "Unit 'schedule' v1 (storages/schedule.json); table 'tasks' keyed by task id, entries()/delete() available. A task record that mentions a session id anywhere is attributable to that session; the plugin deletes only those.",
+      "code": "src/index.js: scheduleTasksTable(), listSchedulesFor(), removeSchedulesFor()",
+      "failureMode": "optional — an unreadable table means zero scheduled tasks are removed; nothing else is affected",
+      "observed": "present (empty on this machine: 0 tasks)"
     },
     {
       "id": "layout:session-log",
@@ -260,11 +278,11 @@
     {
       "id": "bridge:scope-route",
       "where": "both",
-      "access": "POST <prefix>/scope with the custom header and {sessionId} → {ok, sessionId, cwd, logBytes, workdir:{path,exists,entries,bytes,truncated,otherSessions,blocked}, producedFiles:{state:'listed'|'none'|'unavailable', files:[{path,bytes,source}], note}}",
-      "expected": "read-only preview used by the confirmation dialog; it deletes nothing. `blocked` carries a code (filesystem-root | home-directory | dsh-home | inside-dsh-home | install-directory | missing | no-cwd | shared) that the client localizes.",
-      "code": "src/index.js: buildScopeReport() + the scope route; src/client.js: loadScope(), blockedText()",
+      "access": "POST <prefix>/scope with the custom header and {sessionId} → {ok, sessionId, cwd, logBytes, workdir:{path,exists,entries,bytes,truncated,otherSessions,blocked}, producedFiles:{state:'listed'|'none'|'unavailable', files:[{path,bytes,source}], note}, extras:{attachments:{count,bytes,refs}, subagents:[{id,cwd,origin}], schedules:{count,keys}}, readError}",
+      "expected": "read-only preview used by the confirmation dialog; it deletes nothing. `blocked` carries a code (filesystem-root | home-directory | dsh-home | inside-dsh-home | install-directory | missing | no-cwd | shared) that the client localizes. `extras` merges the three 'other' leftovers into one option; the dialog shows only counts and sizes.",
+      "code": "src/index.js: buildScopeReport() + the scope route; src/client.js: loadScope(), blockedText(), the scope rows",
       "failureMode": "the dialog shows a scope error and keeps offering the session-data-only delete",
-      "observed": "added in 0.2.0"
+      "observed": "added in 0.2.0; extras added in 0.2.1"
     },
     {
       "id": "fs:workdir-delete",

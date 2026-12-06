@@ -51,7 +51,7 @@ const path = require('node:path')
 
 const PACKAGE_NAME = 'dsh-plugin-delete-conversation'
 const ROUTE_PREFIX = '/dsh-plugin-delete-conversation'
-const VERSION = '0.2.0'
+const VERSION = '0.2.1'
 const ADAPTED_FOR = 'DSH 0.2.2-rc.5 (desktop profile)'
 /**
  * A custom header cannot be set by a cross-origin page without a CORS preflight,
@@ -362,6 +362,195 @@ async function resolveProducedFiles(candidates, cwd, limit = 500) {
   return files.sort((left, right) => left.path.localeCompare(right.path))
 }
 
+/* ------------------------------------------------------------------ *
+ * "Other" leftovers: attachment objects, subagent Sessions, schedules
+ * ------------------------------------------------------------------ */
+
+/** Unique attachment references carried by a Session's own messages. */
+function collectAttachmentRefs(events) {
+  const refs = new Map()
+  for (const event of events) {
+    const blocks = event?.data?.message?.content
+    if (!Array.isArray(blocks)) continue
+    for (const block of blocks) {
+      const attachment = block?.attachment
+      if (attachment === null || typeof attachment !== 'object') continue
+      const id = attachment.attachmentId
+      if (typeof id !== 'string' || refs.has(id)) continue
+      refs.set(id, {
+        attachmentId: id,
+        name: typeof attachment.name === 'string' ? attachment.name : '',
+        bytes: typeof attachment.bytes === 'number' ? attachment.bytes : 0,
+      })
+    }
+  }
+  return [...refs.values()]
+}
+
+/** `sha256:<hex>` → `<dshHome>/attachments/v1/objects/<hex[0..2]>/<hex>`. */
+function attachmentObjectPath(ctx, state, ref) {
+  const attachments = ctx.get('attachments')
+  const viaService = safeGet(() => {
+    if (typeof attachments?.fileHostPath === 'function') return attachments.fileHostPath(ref)
+    return undefined
+  }, undefined)
+  if (typeof viaService === 'string' && viaService.length > 0) return viaService
+  const hex =
+    typeof ref.attachmentId === 'string' && ref.attachmentId.startsWith('sha256:') ? ref.attachmentId.slice(7) : undefined
+  if (hex === undefined || !/^[0-9a-f]{64}$/i.test(hex)) return undefined
+  return path.join(state.dshHome, 'attachments', 'v1', 'objects', hex.slice(0, 2).toLowerCase(), hex)
+}
+
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+
+/**
+ * Read a Session log as text. The append-only log is a sequence of independent
+ * zstd frames, so a single-shot decompress returns only the first append; every
+ * magic-delimited frame is decompressed here. Used only for the reference scan
+ * that protects shared attachment objects — never for the delete decision itself.
+ */
+async function readSessionLogText(dir, maxBytes = 96 * 1024 * 1024) {
+  const names = await fs.readdir(dir).catch(() => [])
+  const log = names.find((name) => name.startsWith('session.v') && name.includes('jsonl'))
+  if (log === undefined) return ''
+  const file = path.join(dir, log)
+  const info = await fs.stat(file).catch(() => undefined)
+  if (!info?.isFile() || info.size > maxBytes) return ''
+  const raw = await fs.readFile(file)
+  if (!file.endsWith('.zstd')) return raw.toString('utf8')
+  const decompress = safeGet(() => require('node:zlib').zstdDecompressSync, undefined)
+  if (typeof decompress !== 'function') return ''
+  const starts = []
+  let at = raw.indexOf(ZSTD_MAGIC, 0)
+  while (at !== -1) {
+    starts.push(at)
+    at = raw.indexOf(ZSTD_MAGIC, at + 4)
+  }
+  const parts = []
+  for (let index = 0; index < starts.length; index += 1) {
+    const end = index + 1 < starts.length ? starts[index + 1] : raw.length
+    try {
+      parts.push(decompress(raw.subarray(starts[index], end)))
+    } catch {
+      // Magic bytes inside a payload, or a truncated tail: skip that slice.
+    }
+  }
+  return Buffer.concat(parts).toString('utf8')
+}
+
+/**
+ * Attachment objects are content-addressed, so a fork or a repeated upload shares
+ * the same object. An id is only deletable when no other stored Session refers to it.
+ */
+async function findSharedAttachmentIds(ctx, state, excludedSessionIds, ids) {
+  const shared = new Set()
+  if (ids.length === 0) return shared
+  const persistence = ctx.get('sessionPersistence')
+  const snapshots = await Promise.resolve()
+    .then(() => (typeof persistence?.list === 'function' ? persistence.list() : []))
+    .catch(() => [])
+  for (const snapshot of snapshots ?? []) {
+    if (shared.size >= ids.length) break
+    const id = snapshot?.header?.id
+    if (typeof id !== 'string' || excludedSessionIds.has(id)) continue
+    const dirs = await findSessionDirs(state, id)
+    for (const dir of dirs) {
+      const text = await readSessionLogText(dir)
+      if (text.length === 0) continue
+      for (const candidate of ids) {
+        if (!shared.has(candidate) && text.includes(candidate)) shared.add(candidate)
+      }
+    }
+  }
+  return shared
+}
+
+/** Subagent Sessions whose header names this Session as their parent. */
+async function listChildSessions(ctx, sessionId) {
+  const persistence = ctx.get('sessionPersistence')
+  const snapshots = await Promise.resolve()
+    .then(() => (typeof persistence?.list === 'function' ? persistence.list() : []))
+    .catch(() => [])
+  const children = []
+  for (const snapshot of snapshots ?? []) {
+    const header = snapshot?.header
+    if (header === null || typeof header !== 'object') continue
+    if (header.parentSession !== sessionId || typeof header.id !== 'string') continue
+    children.push({ id: header.id, cwd: typeof header.cwd === 'string' ? header.cwd : null, origin: header.origin })
+  }
+  return children
+}
+
+/** The shipped schedule store: domain `schedule` v1, table `tasks`. */
+function scheduleTasksTable(ctx) {
+  const storageDomain = ctx.get('storageDomain')
+  const scheduleDomain = safeGet(() => storageDomain.get('schedule'), undefined)
+  return safeGet(() => scheduleDomain?.table?.('tasks'), undefined)
+}
+
+/** Task keys whose record mentions this Session id anywhere. */
+function listSchedulesFor(ctx, sessionId) {
+  const table = scheduleTasksTable(ctx)
+  if (typeof table?.entries !== 'function') return []
+  const keys = []
+  try {
+    for (const [key, record] of table.entries()) {
+      let text
+      try {
+        text = JSON.stringify(record)
+      } catch {
+        continue
+      }
+      if (typeof text === 'string' && text.includes(sessionId)) keys.push(key)
+    }
+  } catch {
+    return []
+  }
+  return keys
+}
+
+async function removeSchedulesFor(ctx, sessionId) {
+  const table = scheduleTasksTable(ctx)
+  if (typeof table?.delete !== 'function') return []
+  const removed = []
+  for (const key of listSchedulesFor(ctx, sessionId)) {
+    try {
+      await table.delete(key)
+      removed.push(String(key))
+    } catch {
+      /* a task that cannot be removed is reported through the count */
+    }
+  }
+  return removed
+}
+
+/** Delete the unshared attachment objects among `refs`; report what was skipped. */
+async function removeAttachmentObjects(ctx, state, refs, excludedSessionIds) {
+  const ids = refs.map((ref) => ref.attachmentId)
+  const shared = await findSharedAttachmentIds(ctx, state, excludedSessionIds, ids)
+  const deleted = []
+  const skipped = [...shared]
+  let bytes = 0
+  for (const ref of refs) {
+    if (shared.has(ref.attachmentId)) continue
+    const target = attachmentObjectPath(ctx, state, ref)
+    if (target === undefined) {
+      skipped.push(ref.attachmentId)
+      continue
+    }
+    const info = await fs.stat(target).catch(() => undefined)
+    if (!info?.isFile()) continue
+    try {
+      await fs.rm(target, { force: true })
+      deleted.push(ref.attachmentId)
+      bytes += info.size
+    } catch {
+      skipped.push(ref.attachmentId)
+    }
+  }
+  return { deleted, skipped, bytes }
+}
+
 /** Refuse paths whose deletion would break DSH or the machine. */
 function workdirGuard(state, dir) {
   const root = path.parse(dir).root
@@ -459,7 +648,17 @@ async function buildScopeReport(ctx, state, sessionId) {
     otherSessions: [],
     blocked: null,
   }
-  let producedFiles = { state: 'unavailable', files: [], note: 'sessionPersistence.read is unavailable' }
+  // One read of the session log feeds the produced-file list, the attachment
+  // references and the "other" counts; the dialog never triggers a second pass.
+  const produced = await readSessionEvents(persistence, sessionId)
+  const attachmentRefs = collectAttachmentRefs(produced.events)
+  const children = await listChildSessions(ctx, sessionId)
+  const scheduleKeys = listSchedulesFor(ctx, sessionId)
+  let producedFiles = {
+    state: 'unavailable',
+    files: [],
+    note: produced.error ?? 'sessionPersistence.read is unavailable',
+  }
 
   if (cwd === undefined) {
     workdir.blocked = { code: 'no-cwd', message: '该会话没有记录工作目录（可能是子智能体会话或旧格式）' }
@@ -486,7 +685,6 @@ async function buildScopeReport(ctx, state, sessionId) {
         }
       }
       if (workdir.blocked === null) {
-        const produced = await readSessionEvents(persistence, sessionId)
         if (produced.error !== undefined && produced.events.length === 0) {
           producedFiles = { state: 'unavailable', files: [], note: produced.error }
         } else {
@@ -501,7 +699,23 @@ async function buildScopeReport(ctx, state, sessionId) {
   }
 
   const logBytes = safeGet(() => settled?.sizeBytes, undefined)
-  return { sessionId, cwd: cwd ?? null, logBytes, workdir, producedFiles }
+  return {
+    sessionId,
+    cwd: cwd ?? null,
+    logBytes,
+    workdir,
+    producedFiles,
+    extras: {
+      attachments: {
+        count: attachmentRefs.length,
+        bytes: attachmentRefs.reduce((total, ref) => total + (typeof ref.bytes === 'number' ? ref.bytes : 0), 0),
+        refs: attachmentRefs,
+      },
+      subagents: children,
+      schedules: { count: scheduleKeys.length, keys: scheduleKeys },
+    },
+    readError: produced.error ?? null,
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -559,6 +773,24 @@ async function buildDoctorReport(ctx, state) {
   check('sessions.get', 'optional', typeof ctx.get('sessions')?.get === 'function', 'detects a live Session')
   check('agents.get', 'optional', typeof ctx.get('agents')?.get === 'function', 'detects a running turn, polled after the stop request')
   check('sessionPersistence.stat', 'optional', typeof ctx.get('sessionPersistence')?.stat === 'function', 'reads the header (cwd) and verifies the log afterwards')
+  check(
+    'sessionPersistence.open',
+    'optional',
+    typeof ctx.get('sessionPersistence')?.open === 'function',
+    'reads a session log for produced files and attachment references',
+  )
+  check(
+    'attachments.fileHostPath',
+    'optional',
+    typeof ctx.get('attachments')?.fileHostPath === 'function',
+    'maps an attachment ref to its object file — falls back to <dshHome>/attachments/v1/objects/<xx>/<hex>',
+  )
+  check(
+    'domain:schedule open',
+    'optional',
+    typeof scheduleTasksTable(ctx)?.entries === 'function',
+    'the schedule store (domain "schedule" v1, table "tasks") used by the "other" scope',
+  )
 
   const found = []
   for (const root of state.sessionsRoots) {
@@ -661,6 +893,7 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
     domainGlobalFields: [],
     workdir: null,
     producedFiles: [],
+    extras: null,
   }
 
   if (typeof sessionId !== 'string' || !SESSION_ID_PATTERN.test(sessionId)) {
@@ -686,9 +919,12 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
   // locked file (a useful preflight) and it is undone if the session removal fails.
   const wantsWorkdir = options?.scope?.workingDirectory === true
   const wantsProduced = options?.scope?.producedFiles === true
+  const wantsExtras = options?.scope?.extras === true
+  const depth = typeof options?.depth === 'number' ? options.depth : 0
   let renamedWorkdir
   let producedPlan = []
-  if (wantsWorkdir || wantsProduced) {
+  let extrasPlan
+  if (wantsWorkdir || wantsProduced || wantsExtras) {
     const report = await buildScopeReport(ctx, state, sessionId)
     if (wantsWorkdir) {
       if (report.workdir.blocked !== null) {
@@ -706,11 +942,14 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
       }
       renamedWorkdir = { original: report.workdir.path, renamed }
       removed.workdir = { path: report.workdir.path, deleted: false, renamedTo: renamed }
-    } else if (report.producedFiles.state === 'listed') {
-      producedPlan = report.producedFiles.files
-    } else {
-      warnings.push(`no produced files could be listed (${report.producedFiles.note ?? report.producedFiles.state})`)
+    } else if (wantsProduced) {
+      if (report.producedFiles.state === 'listed') {
+        producedPlan = report.producedFiles.files
+      } else {
+        warnings.push(`no produced files could be listed (${report.producedFiles.note ?? report.producedFiles.state})`)
+      }
     }
+    if (wantsExtras) extrasPlan = report.extras
   }
 
   // ---- 0. stop live work, write the durable gate, let derived state clean up
@@ -913,6 +1152,57 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
         warnings.push(`could not remove ${file.path}: ${cause instanceof Error ? cause.message : String(cause)}`)
       }
     }
+  }
+
+  // ---- 4c. "other" leftovers: subagent Sessions, schedules, attachments ----
+  if (wantsExtras) {
+    const extras = extrasPlan ?? { attachments: { refs: [] }, subagents: [], schedules: { keys: [] } }
+    const removedExtras = {
+      subagents: [],
+      schedules: [],
+      attachments: { deleted: [], skipped: [], bytes: 0 },
+    }
+
+    // A subagent is an independent stored Session, so it is deleted as one. Its
+    // working directory is deliberately NOT touched: children share the parent's.
+    if (depth < 8) {
+      for (const child of extras.subagents ?? []) {
+        if (typeof child?.id !== 'string' || !SESSION_ID_PATTERN.test(child.id)) continue
+        try {
+          await deleteConversation(ctx, state, child.id, { scope: { extras: true }, depth: depth + 1 })
+          removedExtras.subagents.push(child.id)
+        } catch (cause) {
+          warnings.push(
+            `could not delete subagent session ${child.id}: ${cause instanceof Error ? cause.message : String(cause)}`,
+          )
+        }
+      }
+    } else {
+      warnings.push('subagent recursion stopped at depth 8')
+    }
+
+    // Scheduled tasks whose record mentions this Session.
+    const scheduleTable = scheduleTasksTable(ctx)
+    if (typeof scheduleTable?.delete === 'function') {
+      for (const key of extras.schedules?.keys ?? []) {
+        try {
+          await scheduleTable.delete(key)
+          removedExtras.schedules.push(String(key))
+        } catch (cause) {
+          warnings.push(`could not remove schedule ${String(key)}: ${cause instanceof Error ? cause.message : String(cause)}`)
+        }
+      }
+    }
+
+    // Content-addressed objects shared with a fork or another Session are kept.
+    const excluded = new Set([sessionId, ...removedExtras.subagents])
+    removedExtras.attachments = await removeAttachmentObjects(ctx, state, extras.attachments?.refs ?? [], excluded)
+    if (removedExtras.attachments.skipped.length > 0) {
+      warnings.push(
+        `${removedExtras.attachments.skipped.length} attachment object(s) were kept because another session still references them or they are not on disk`,
+      )
+    }
+    removed.extras = removedExtras
   }
 
   } catch (cause) {

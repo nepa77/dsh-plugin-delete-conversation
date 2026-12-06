@@ -71,6 +71,8 @@ function makeHost({ home, sessionsRoot, names = ['storageDomain', 'workspaceRegi
     persistence: {},
     /** sessionId -> SessionEvent[] returned by open(id,'read'). */
     eventsById: {},
+    /** schedule key -> task record. */
+    schedules: new Map(),
   }
 
   const workspacesTable = {
@@ -96,6 +98,16 @@ function makeHost({ home, sessionsRoot, names = ['storageDomain', 'workspaceRegi
               state.cacheDeletes.push(key)
               return true
             },
+          }
+        : undefined,
+  }
+  const scheduleDomain = {
+    name: 'schedule',
+    table: (name) =>
+      name === 'tasks'
+        ? {
+            entries: () => state.schedules.entries(),
+            delete: async (key) => state.schedules.delete(key),
           }
         : undefined,
   }
@@ -151,7 +163,16 @@ function makeHost({ home, sessionsRoot, names = ['storageDomain', 'workspaceRegi
   }
 
   const available = {
-    storageDomain: { get: (name) => (name === 'workspace' ? workspaceDomain : name === 'session_projcache' ? projcacheDomain : undefined) },
+    storageDomain: {
+      get: (name) =>
+        name === 'workspace'
+          ? workspaceDomain
+          : name === 'session_projcache'
+            ? projcacheDomain
+            : name === 'schedule'
+              ? scheduleDomain
+              : undefined,
+    },
     workspaceRegistry: registry,
     sessions: { get: (id) => (state.live && id === SESSION_ID ? { id } : undefined) },
     agents: { get: (id) => (id === SESSION_ID && state.running ? { status: 'running' } : undefined) },
@@ -161,7 +182,9 @@ function makeHost({ home, sessionsRoot, names = ['storageDomain', 'workspaceRegi
           ? undefined
           : { header: { id, cwd: state.persistence[id].cwd }, sizeBytes: 2048 },
       list: async () =>
-        Object.entries(state.persistence).map(([id, value]) => ({ header: { id, cwd: value.cwd } })),
+        Object.entries(state.persistence).map(([id, value]) => ({
+          header: { id, cwd: value.cwd, parentSession: value.parentSession },
+        })),
       open: async (id) => {
         const events = state.eventsById[id] ?? []
         return {
@@ -493,6 +516,68 @@ process.stdout.write('delete scope: a filesystem root is refused\n')
   assert.equal(report.workdir.blocked.code, 'filesystem-root')
   await rm(fixture.home, { recursive: true, force: true })
   ok('filesystem root is refused')
+}
+
+process.stdout.write('delete scope: "other" removes unshared attachments, subagent sessions and schedules\n')
+{
+  const HEX_A = 'a1'.repeat(32)
+  const HEX_B = 'b2'.repeat(32)
+  const CHILD_ID = 'session-cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const OTHER_SESSION = 'session-oooooooo-oooo-4ooo-8ooo-oooooooooooo'
+
+  const fixture = await makeHome()
+  const { ctx, state } = makeHost(fixture)
+
+  // Two attachment objects: A is referenced only here, B is also referenced by
+  // another stored session and must survive.
+  const objectA = path.join(fixture.home, 'attachments', 'v1', 'objects', HEX_A.slice(0, 2), HEX_A)
+  const objectB = path.join(fixture.home, 'attachments', 'v1', 'objects', HEX_B.slice(0, 2), HEX_B)
+  await mkdir(path.dirname(objectA), { recursive: true })
+  await mkdir(path.dirname(objectB), { recursive: true })
+  await writeFile(objectA, 'A'.repeat(10))
+  await writeFile(objectB, 'B'.repeat(20))
+
+  const childDir = path.join(fixture.sessionsRoot, '--D-work--', CHILD_ID)
+  await mkdir(childDir, { recursive: true })
+  await writeFile(path.join(childDir, 'session.v4.jsonl.zstd'), 'child-log')
+
+  const otherDir = path.join(fixture.sessionsRoot, '--D-other--', OTHER_SESSION)
+  await mkdir(otherDir, { recursive: true })
+  await writeFile(path.join(otherDir, 'session.v4.jsonl'), `another session references sha256:${HEX_B}`)
+
+  const block = (id, name, bytes) => ({
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'file', attachment: { attachmentId: `sha256:${id}`, name, bytes } }] } },
+  })
+  state.eventsById[SESSION_ID] = [block(HEX_A, 'a.xlsx', 10), block(HEX_B, 'b.png', 20)]
+  state.persistence[SESSION_ID] = {}
+  state.persistence[CHILD_ID] = { parentSession: SESSION_ID }
+  state.persistence[OTHER_SESSION] = {}
+  state.schedules.set('task-1', { id: 'task-1', prompt: 'ping', target: { sessionId: SESSION_ID } })
+  state.schedules.set('task-2', { id: 'task-2', prompt: 'unrelated' })
+
+  const report = await plugin.buildScopeReport(ctx, fakeState(fixture), SESSION_ID)
+  assert.equal(report.extras.attachments.count, 2, 'two attachment refs are reported')
+  assert.equal(report.extras.attachments.bytes, 30)
+  assert.deepEqual(
+    report.extras.subagents.map((entry) => entry.id),
+    [CHILD_ID],
+    'the subagent session is attributed to its parent',
+  )
+  assert.equal(report.extras.schedules.count, 1, 'only the task mentioning this session counts')
+
+  const result = await plugin.deleteConversation(ctx, fakeState(fixture), SESSION_ID, { scope: { extras: true } })
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.removed.extras.subagents, [CHILD_ID])
+  assert.deepEqual(result.removed.extras.schedules, ['task-1'])
+  assert.equal(state.schedules.has('task-1'), false, 'the referencing task is gone')
+  assert.equal(state.schedules.has('task-2'), true, 'an unrelated task stays')
+  assert.equal(await exists(objectA), false, 'the unshared attachment object is gone')
+  assert.equal(await exists(objectB), true, 'an object another session references survives')
+  assert.deepEqual(result.removed.extras.attachments.skipped, [`sha256:${HEX_B}`])
+  assert.equal(await exists(childDir), false, 'the subagent session log is gone')
+  await rm(fixture.home, { recursive: true, force: true })
+  ok('other: unshared attachment + subagent + schedule removed; shared attachment kept')
 }
 
 process.stdout.write('doctor report\n')
