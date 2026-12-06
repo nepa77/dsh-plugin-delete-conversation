@@ -528,6 +528,7 @@ process.stdout.write('delete scope: "other" removes unshared attachments, subage
 {
   const HEX_A = 'a1'.repeat(32)
   const HEX_B = 'b2'.repeat(32)
+  const HEX_C = 'c3'.repeat(32)
   const CHILD_ID = 'session-cccccccc-cccc-4ccc-8ccc-cccccccccccc'
   const FORK_ID = 'session-ffffffff-ffff-4fff-8fff-ffffffffffff'
   const OTHER_SESSION = 'session-oooooooo-oooo-4ooo-8ooo-oooooooooooo'
@@ -556,7 +557,16 @@ process.stdout.write('delete scope: "other" removes unshared attachments, subage
     type: 'assistant/message',
     data: { message: { content: [{ type: 'file', attachment: { attachmentId: `sha256:${id}`, name, bytes } }] } },
   })
-  state.eventsById[SESSION_ID] = [block(HEX_A, 'a.xlsx', 10), block(HEX_B, 'b.png', 20)]
+  // A user upload lives under data.content, not data.message.content.
+  const userBlock = (id, name, bytes) => ({
+    type: 'user/message',
+    data: { content: [{ type: 'image', attachment: { attachmentId: `sha256:${id}`, name, bytes } }] },
+  })
+  state.eventsById[SESSION_ID] = [
+    block(HEX_A, 'a.xlsx', 10),
+    block(HEX_B, 'b.png', 20),
+    userBlock(HEX_C, 'c.png', 40),
+  ]
   state.persistence[SESSION_ID] = {}
   state.persistence[CHILD_ID] = { parentSession: SESSION_ID, origin: 'subagent' }
   // A fork also carries parentSession; it must never be treated as a child.
@@ -566,8 +576,8 @@ process.stdout.write('delete scope: "other" removes unshared attachments, subage
   state.schedules.set('task-2', { id: 'task-2', prompt: 'unrelated' })
 
   const report = await plugin.buildScopeReport(ctx, fakeState(fixture), SESSION_ID)
-  assert.equal(report.extras.attachments.count, 2, 'two attachment refs are reported')
-  assert.equal(report.extras.attachments.bytes, 30)
+  assert.equal(report.extras.attachments.count, 3, 'assistant, tool-result and user-message shapes all count')
+  assert.equal(report.extras.attachments.bytes, 70)
   assert.deepEqual(
     report.extras.subagents.map((entry) => entry.id),
     [CHILD_ID],
@@ -650,6 +660,29 @@ process.stdout.write('delete scope: a directory another session references is re
   await rm(work, { recursive: true, force: true })
   await rm(fixture.home, { recursive: true, force: true })
   ok('workdir-refused when another session referenced a file inside it')
+}
+
+process.stdout.write('delete scope: a shared workdir still lists produced files\n')
+{
+  const work = await mkdtemp(path.join(tmpdir(), 'dsh-delete-work-'))
+  const own = path.join(work, 'own.txt')
+  await writeFile(own, 'own')
+
+  const fixture = await makeHome()
+  const { ctx, state } = makeHost(fixture)
+  state.persistence[SESSION_ID] = { cwd: work }
+  state.persistence[OTHER_ID] = { cwd: work }
+  state.eventsById[SESSION_ID] = [
+    { seq: 0, type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: own }) } },
+  ]
+
+  const report = await plugin.buildScopeReport(ctx, fakeState(fixture), SESSION_ID)
+  assert.equal(report.workdir.blocked.code, 'shared', 'the directory itself is refused')
+  assert.equal(report.producedFiles.state, 'listed', 'produced files stay available for a shared directory')
+  assert.deepEqual(report.producedFiles.files.map((file) => path.basename(file.path)), ['own.txt'])
+  await rm(work, { recursive: true, force: true })
+  await rm(fixture.home, { recursive: true, force: true })
+  ok('shared workdir: directory refused, produced files still listed')
 }
 
 process.stdout.write('doctor report\n')

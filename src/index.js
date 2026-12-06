@@ -51,7 +51,7 @@ const path = require('node:path')
 
 const PACKAGE_NAME = 'dsh-plugin-delete-conversation'
 const ROUTE_PREFIX = '/dsh-plugin-delete-conversation'
-const VERSION = '0.2.2'
+const VERSION = '0.2.3'
 const ADAPTED_FOR = 'DSH 0.2.2-rc.5 (desktop profile)'
 /**
  * A custom header cannot be set by a cross-origin page without a CORS preflight,
@@ -366,24 +366,38 @@ async function resolveProducedFiles(candidates, cwd, limit = 500) {
  * "Other" leftovers: attachment objects, subagent Sessions, schedules
  * ------------------------------------------------------------------ */
 
-/** Unique attachment references carried by a Session's own messages. */
+/**
+ * Unique attachment references carried by a Session's own events.
+ *
+ * The same reference appears in several shapes — `assistant/message` and
+ * `tool/result` under `data.message.content`, `user/message` under `data.content`,
+ * and `agent/inbox/spliced` under `data.inserted[].content`. A deep walk collects
+ * all of them instead of hardcoding three paths that may change again.
+ */
 function collectAttachmentRefs(events) {
   const refs = new Map()
-  for (const event of events) {
-    const blocks = event?.data?.message?.content
-    if (!Array.isArray(blocks)) continue
-    for (const block of blocks) {
-      const attachment = block?.attachment
-      if (attachment === null || typeof attachment !== 'object') continue
-      const id = attachment.attachmentId
-      if (typeof id !== 'string' || refs.has(id)) continue
-      refs.set(id, {
-        attachmentId: id,
-        name: typeof attachment.name === 'string' ? attachment.name : '',
-        bytes: typeof attachment.bytes === 'number' ? attachment.bytes : 0,
-      })
+  const visit = (value, depth) => {
+    if (depth > 8 || value === null || typeof value !== 'object') return
+    if (Array.isArray(value)) {
+      for (const entry of value) visit(entry, depth + 1)
+      return
+    }
+    const id = value.attachmentId
+    if (typeof id === 'string' && id.startsWith('sha256:')) {
+      if (!refs.has(id)) {
+        refs.set(id, {
+          attachmentId: id,
+          name: typeof value.name === 'string' ? value.name : '',
+          bytes: typeof value.bytes === 'number' ? value.bytes : 0,
+        })
+      }
+      return
+    }
+    for (const entry of Object.values(value)) {
+      if (typeof entry === 'object') visit(entry, depth + 1)
     }
   }
+  for (const event of events) visit(event?.data, 0)
   return [...refs.values()]
 }
 
@@ -740,16 +754,17 @@ async function buildScopeReport(ctx, state, sessionId) {
           otherSessions: sharing,
         }
       }
-      if (workdir.blocked === null) {
-        if (produced.error !== undefined && produced.events.length === 0) {
-          producedFiles = { state: 'unavailable', files: [], note: produced.error }
-        } else {
-          const files = await resolveProducedFiles(extractProducedFiles(produced.events, cwd), cwd)
-          producedFiles =
-            files.length === 0
-              ? { state: 'none', files: [], note: '会话日志里没有可解析的写入路径，无法列出产出文件' }
-              : { state: 'listed', files, note: produced.error ?? '' }
-        }
+      // Produced files do NOT depend on whether the whole directory may be
+      // deleted: a directory shared with other Sessions still allows removing only
+      // the files this Session wrote, each checked for sharing at delete time.
+      if (produced.error !== undefined && produced.events.length === 0) {
+        producedFiles = { state: 'unavailable', files: [], note: produced.error }
+      } else {
+        const files = await resolveProducedFiles(extractProducedFiles(produced.events, cwd), cwd)
+        producedFiles =
+          files.length === 0
+            ? { state: 'none', files: [], note: '会话日志里没有可解析的写入路径，无法列出产出文件' }
+            : { state: 'listed', files, note: produced.error ?? '' }
       }
     }
   }
