@@ -1,6 +1,6 @@
 {
   "plugin": "dsh-plugin-delete-conversation",
-  "pluginVersion": "0.2.8",
+  "pluginVersion": "0.2.9",
   "adaptedFor": {
     "capturedAt": "2026-12-06",
     "dshBuild": "DSH desktop nightly (profile 'desktop'), captured from the live inspector surface of the running Host and Client plus the installed upgrade guide",

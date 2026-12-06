@@ -106,7 +106,7 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 |---|---|---|
 | 工作目录 | `sessionPersistence.stat(id).header.cwd` | 必须是绝对路径且存在；护栏见上表；被别的会话共用时禁止；删除前先改名（可回滚） |
 | 产出文件 | `sessionPersistence.open(id,'read')` 的事件流 | 只取"写文件类工具调用"的参数路径 + `file`/`image` 块的 `attachment.name` 对上工作目录里真实存在的文件；按 `group: 'deliverable'`（`present`/附件卡片）与 `'process'`（其它写入工具）分两组，**界面只显示这两行**，勾一行等于全选该组；宿主按 `scope.producedGroups` 过滤，并且只用"自己重新推导出的清单"做交集（`scope.producedPaths` 亦可逐路径收窄，伪造路径无效）；**再查一遍其它会话的日志**，被写过/读过的一律保留。**这一项与工作目录是否可删无关**：目录被共用时仍可只删本会话写出的文件 |
-| 其他·附件 | 事件流里任意带 `sha256:` `attachmentId` 的对象 | 实测三种结构：`assistant/message`/`tool/result` 的 `data.message.content[]`、`user/message` 的 `data.content[]`、`agent/inbox/spliced` 的 `data.inserted[].content[]`。实现用深度遍历（深度 8），不写死路径——只走 `message.content` 会漏掉用户上传的图片。`sha256:<hex>` → `attachments/v1/objects/<hex[0:2]>/<hex>`（先试 `attachments.fileHostPath`）；**删除前必须把 id 放到其它所有会话日志里查一遍**，被引用的对象保留 |
+| 其他·附件 | 事件流里任意带 `sha256:` `attachmentId` 的对象 | 实测三种结构：`assistant/message`/`tool/result` 的 `data.message.content[]`、`user/message` 的 `data.content[]`、`agent/inbox/spliced` 的 `data.inserted[].content[]`。实现用深度遍历（深度 8），不写死路径——只走 `message.content` 会漏掉用户上传的图片。路径候选 = `attachments.fileHostPath` → `imageHostPath` → `attachments/v1/objects/<hex[0:2]>/<hex>`，**取第一个真实存在的文件**（0.2.9 前只试 fileHostPath，它对图片引用会返回一个不存在的路径，导致静默跳过、一个都不删）；都找不到记 `missing` 并告警。**删除前必须把 id 放到其它所有会话日志里查一遍**，被引用的对象保留 |
 | 其他·子会话 | `sessionPersistence.list()` 的 `header.parentSession` | 只有 `origin === 'subagent'` 且 `isSeeded !== true` 才算子会话（探针实测 56 个会话里 24 个 `origin:"subagent"`）。**分叉也可能带 `parentSession`，绝不能当子会话删**；递归深度上限 8；**不删**子会话的 cwd |
 | 其他·定时任务 | `schedule` 域 v1 的 `tasks` 表（`<dshHome>/storages/schedule.json`） | 只删记录 JSON 里出现该会话 id 的任务；解析不到任务表时视为 0 个 |
 

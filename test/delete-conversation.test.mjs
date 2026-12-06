@@ -760,6 +760,60 @@ process.stdout.write('delete scope: group selection (process only)\n')
   ok('group selection deletes only the checked group')
 }
 
+process.stdout.write('delete scope: a wrong service locator still finds the object on disk\n')
+{
+  const HEX = 'd4'.repeat(32)
+  const fixture = await makeHome()
+  const { ctx, state } = makeHost(fixture)
+  const objectPath = path.join(fixture.home, 'attachments', 'v1', 'objects', HEX.slice(0, 2), HEX)
+  await mkdir(path.dirname(objectPath), { recursive: true })
+  await writeFile(objectPath, 'x'.repeat(16))
+  state.persistence[SESSION_ID] = {}
+  state.eventsById[SESSION_ID] = [
+    {
+      seq: 0,
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'image', attachment: { attachmentId: `sha256:${HEX}`, name: 'shot.png', bytes: 16 } }] } },
+    },
+  ]
+  const realGet = ctx.get
+  ctx.get = (name) =>
+    name === 'attachments'
+      ? {
+          // Both locators answer with paths that do not exist for this ref kind.
+          fileHostPath: () => path.join(fixture.home, 'nowhere', 'wrong.bin'),
+          imageHostPath: () => path.join(fixture.home, 'nowhere2', 'wrong2.bin'),
+        }
+      : realGet(name)
+
+  const result = await plugin.deleteConversation(ctx, fakeState(fixture), SESSION_ID, { scope: { extras: true } })
+  assert.deepEqual(result.removed.extras.attachments.deleted, [`sha256:${HEX}`], 'the on-disk layout is the fallback')
+  assert.equal(await exists(objectPath), false, 'the object is really gone')
+  await rm(fixture.home, { recursive: true, force: true })
+  ok('a bogus service locator falls back to the object layout instead of silently skipping')
+}
+
+process.stdout.write('delete scope: an object that is not on disk is reported as missing\n')
+{
+  const HEX = 'e5'.repeat(32)
+  const fixture = await makeHome()
+  const { ctx, state } = makeHost(fixture)
+  state.persistence[SESSION_ID] = {}
+  state.eventsById[SESSION_ID] = [
+    {
+      seq: 0,
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'file', attachment: { attachmentId: `sha256:${HEX}`, name: 'gone.bin', bytes: 1 } }] } },
+    },
+  ]
+  const result = await plugin.deleteConversation(ctx, fakeState(fixture), SESSION_ID, { scope: { extras: true } })
+  assert.deepEqual(result.removed.extras.attachments.deleted, [])
+  assert.deepEqual(result.removed.extras.attachments.missing, [`sha256:${HEX}`])
+  assert.ok(result.warnings.some((warning) => warning.includes('not found on disk')), 'the missing object is reported')
+  await rm(fixture.home, { recursive: true, force: true })
+  ok('a missing object is reported in missing + warnings, not silently ignored')
+}
+
 process.stdout.write('doctor report\n')
 {
   const fixture = await makeHome()

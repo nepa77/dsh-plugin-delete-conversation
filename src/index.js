@@ -51,7 +51,7 @@ const path = require('node:path')
 
 const PACKAGE_NAME = 'dsh-plugin-delete-conversation'
 const ROUTE_PREFIX = '/dsh-plugin-delete-conversation'
-const VERSION = '0.2.8'
+const VERSION = '0.2.9'
 const ADAPTED_FOR = 'DSH 0.2.2-rc.5 (desktop profile)'
 /**
  * A custom header cannot be set by a cross-origin page without a CORS preflight,
@@ -413,18 +413,29 @@ function collectAttachmentRefs(events) {
   return [...refs.values()]
 }
 
-/** `sha256:<hex>` → `<dshHome>/attachments/v1/objects/<hex[0..2]>/<hex>`. */
-function attachmentObjectPath(ctx, state, ref) {
+/**
+ * Every path an attachment ref may live at: the shipped service's own locator
+ * (file, then image) plus the on-disk layout, which is what the service returns
+ * on this build for images. All candidates are returned because the service can
+ * answer with a path that does not exist for the ref's kind; the deletion then
+ * takes the first candidate that is a real file instead of silently skipping it.
+ */
+function attachmentObjectCandidates(ctx, state, ref) {
   const attachments = ctx.get('attachments')
-  const viaService = safeGet(() => {
-    if (typeof attachments?.fileHostPath === 'function') return attachments.fileHostPath(ref)
-    return undefined
-  }, undefined)
-  if (typeof viaService === 'string' && viaService.length > 0) return viaService
+  const candidates = []
+  for (const method of ['fileHostPath', 'imageHostPath']) {
+    const found = safeGet(() => {
+      if (typeof attachments?.[method] === 'function') return attachments[method](ref)
+      return undefined
+    }, undefined)
+    if (typeof found === 'string' && found.length > 0) candidates.push(found)
+  }
   const hex =
     typeof ref.attachmentId === 'string' && ref.attachmentId.startsWith('sha256:') ? ref.attachmentId.slice(7) : undefined
-  if (hex === undefined || !/^[0-9a-f]{64}$/i.test(hex)) return undefined
-  return path.join(state.dshHome, 'attachments', 'v1', 'objects', hex.slice(0, 2).toLowerCase(), hex)
+  if (hex !== undefined && /^[0-9a-f]{64}$/i.test(hex)) {
+    candidates.push(path.join(state.dshHome, 'attachments', 'v1', 'objects', hex.slice(0, 2).toLowerCase(), hex))
+  }
+  return [...new Set(candidates)]
 }
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
@@ -677,33 +688,38 @@ async function removeSchedulesFor(ctx, sessionId) {
 /** Delete the unshared attachment objects among `refs`; report what was skipped. */
 async function removeAttachmentObjects(ctx, state, refs, excludedSessionIds) {
   const ids = refs.map((ref) => ref.attachmentId)
-  if (ids.length === 0) return { deleted: [], skipped: [], bytes: 0, unreadable: 0 }
+  if (ids.length === 0) return { deleted: [], skipped: [], missing: [], bytes: 0, unreadable: 0 }
   const scan = await scanOtherSessionLogs(ctx, state, excludedSessionIds, ids)
   if (scan.unreadable > 0) {
     // One unreadable log could hold a reference to any of them: keep everything.
-    return { deleted: [], skipped: ids, bytes: 0, unreadable: scan.unreadable }
+    return { deleted: [], skipped: ids, missing: [], bytes: 0, unreadable: scan.unreadable }
   }
   const deleted = []
   const skipped = [...scan.found]
+  const missing = []
   let bytes = 0
   for (const ref of refs) {
     if (scan.found.has(ref.attachmentId)) continue
-    const target = attachmentObjectPath(ctx, state, ref)
-    if (target === undefined) {
-      skipped.push(ref.attachmentId)
-      continue
+    let removed = false
+    // The service's locator can name a path that does not exist for this kind of
+    // ref; take the first candidate that is a real file instead of skipping.
+    for (const candidate of attachmentObjectCandidates(ctx, state, ref)) {
+      const info = await fs.stat(candidate).catch(() => undefined)
+      if (!info?.isFile()) continue
+      try {
+        await fs.rm(candidate, { force: true })
+        deleted.push(ref.attachmentId)
+        bytes += info.size
+        removed = true
+      } catch {
+        skipped.push(ref.attachmentId)
+        removed = true
+      }
+      break
     }
-    const info = await fs.stat(target).catch(() => undefined)
-    if (!info?.isFile()) continue
-    try {
-      await fs.rm(target, { force: true })
-      deleted.push(ref.attachmentId)
-      bytes += info.size
-    } catch {
-      skipped.push(ref.attachmentId)
-    }
+    if (!removed) missing.push(ref.attachmentId)
   }
-  return { deleted, skipped, bytes, unreadable: 0 }
+  return { deleted, skipped, missing, bytes, unreadable: 0 }
 }
 
 /** Refuse paths whose deletion would break DSH or the machine. */
@@ -1028,6 +1044,7 @@ async function buildDoctorReport(ctx, state) {
     dshHome: state.dshHome,
     sessionsRoots: state.sessionsRoots,
     clientStatus: clientStatus ?? null,
+    lastDelete: state.lastDelete ?? null,
     ok: required.every((entry) => entry.ok),
     requiredFailures: required.filter((entry) => !entry.ok).map((entry) => entry.id),
     checks,
@@ -1403,7 +1420,7 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
     const removedExtras = {
       subagents: [],
       schedules: [],
-      attachments: { deleted: [], skipped: [], bytes: 0 },
+      attachments: { deleted: [], skipped: [], missing: [], bytes: 0 },
     }
 
     // A subagent is an independent stored Session, so it is deleted as one. Its
@@ -1445,6 +1462,11 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
         `${removedExtras.attachments.unreadable} session log(s) could not be read, so no attachment object was removed`,
       )
     }
+    if (removedExtras.attachments.missing.length > 0) {
+      warnings.push(
+        `${removedExtras.attachments.missing.length} attachment object(s) were not found on disk (checked the service locator and the object layout)`,
+      )
+    }
     if (removedExtras.attachments.skipped.length > 0) {
       warnings.push(
         `${removedExtras.attachments.skipped.length} attachment object(s) were kept because another session still references them or they are not on disk`,
@@ -1466,6 +1488,16 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
       await fs.rename(renamedWorkdir.renamed, renamedWorkdir.original).catch(() => {
         warnings.push(`the working directory stays at ${renamedWorkdir.renamed}; rename it back manually`)
       })
+    }
+    if (depth === 0) {
+      state.lastDelete = {
+        at: Date.now(),
+        sessionId,
+        ok: false,
+        code: safeGet(() => cause?.code, undefined),
+        message: cause instanceof Error ? cause.message : String(cause),
+        warnings,
+      }
     }
     throw cause
   }
@@ -1505,6 +1537,7 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
     warnings.push('the session still reports stored state after deletion; a live handle may have re-materialized it (reload or restart DSH)')
   }
 
+  if (depth === 0) state.lastDelete = { at: Date.now(), sessionId, ok: true, removed, warnings }
   return { ok: true, sessionId, removed, warnings }
 }
 
