@@ -51,7 +51,7 @@ const path = require('node:path')
 
 const PACKAGE_NAME = 'dsh-plugin-delete-conversation'
 const ROUTE_PREFIX = '/dsh-plugin-delete-conversation'
-const VERSION = '0.2.4'
+const VERSION = '0.2.5'
 const ADAPTED_FOR = 'DSH 0.2.2-rc.5 (desktop profile)'
 /**
  * A custom header cannot be set by a cross-origin page without a CORS preflight,
@@ -1050,15 +1050,22 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
       removed.workdir = { path: report.workdir.path, deleted: false, renamedTo: renamed }
     } else if (wantsProduced) {
       if (report.producedFiles.state === 'listed') {
-        // The browser may narrow the list; only paths the Host itself derived are
-        // ever deletable, so a forged path is ignored instead of trusted.
+        // The browser may narrow the list to whole groups or to explicit paths; only
+        // files the Host itself derived are ever deletable, so a forged entry is
+        // ignored instead of trusted.
+        const groups = options?.scope?.producedGroups
         const wanted = Array.isArray(options?.scope?.producedPaths)
           ? new Set(options.scope.producedPaths.map((entry) => normalizeForCompare(String(entry))))
           : null
-        producedPlan =
-          wanted === null
-            ? report.producedFiles.files
-            : report.producedFiles.files.filter((file) => wanted.has(normalizeForCompare(file.path)))
+        producedPlan = report.producedFiles.files
+        if (groups !== null && typeof groups === 'object') {
+          producedPlan = producedPlan.filter((file) =>
+            file.group === 'deliverable' ? groups.deliverable === true : groups.process === true,
+          )
+        }
+        if (wanted !== null) {
+          producedPlan = producedPlan.filter((file) => wanted.has(normalizeForCompare(file.path)))
+        }
       } else {
         warnings.push(`no produced files could be listed (${report.producedFiles.note ?? report.producedFiles.state})`)
       }

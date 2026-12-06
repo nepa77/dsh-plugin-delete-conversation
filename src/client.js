@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '0.2.4'
+    var VERSION = '0.2.5'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -237,11 +237,11 @@ window.__ModuleLoader__.load({
           scopeEntries: function (count) {
             return count + ' 项'
           },
-          scopeSelected: function (selected, total) {
-            return '已选 ' + selected + ' / 共 ' + total + ' 个'
+          scopeGroupDetail: function (count, bytes) {
+            return count + ' 个' + (bytes ? ' · ' + bytes : '')
           },
-          scopeDeliverables: '成果（展示过的文件）',
-          scopeProcess: '过程文件（脚本等）',
+          scopeDeliverables: '成果',
+          scopeProcess: '过程文件',
           scopeProducedNone: '会话记录里没有可解析的写入路径',
           scopeProducedUnavailable: '无法读取会话记录',
           scopeOther: '其他',
@@ -298,11 +298,11 @@ window.__ModuleLoader__.load({
         scopeEntries: function (count) {
           return count + ' entries'
         },
-        scopeSelected: function (selected, total) {
-          return selected + ' of ' + total + ' selected'
+        scopeGroupDetail: function (count, bytes) {
+          return count + (bytes ? ' · ' + bytes : '')
         },
-        scopeDeliverables: 'Deliverables (shown in the conversation)',
-        scopeProcess: 'Working files (scripts and so on)',
+        scopeDeliverables: 'Deliverables',
+        scopeProcess: 'Working files',
         scopeProducedNone: 'The session log names no writable file paths',
         scopeProducedUnavailable: 'The session log could not be read',
         scopeOther: 'Other',
@@ -437,7 +437,15 @@ window.__ModuleLoader__.load({
         var withFiles = canProduced && !withDir && choice.producedFiles === true
         var set = function (patch) {
           props.setChoice(
-            Object.assign({ workingDirectory: false, producedFiles: false, producedPaths: null, extras: false }, choice, patch),
+            Object.assign(
+              {
+                workingDirectory: false,
+                producedGroups: { deliverable: false, process: false },
+                extras: false,
+              },
+              choice,
+              patch,
+            ),
           )
         }
 
@@ -521,152 +529,82 @@ window.__ModuleLoader__.load({
             ],
           ),
         )
-        // 3. produced files, grouped by how they were written
+        // 3. produced files: two group rows only, so a long session stays readable.
+        //    Checking a group selects every file in it; the Host still re-derives the
+        //    list and drops anything another Session references.
         var producedFiles =
           produced !== null && produced !== undefined && produced.state === 'listed' ? produced.files || [] : []
-        var selection =
-          choice.producedPaths === null || choice.producedPaths === undefined ? null : new Set(choice.producedPaths)
-        var fileSelected = function (filePath) {
-          return selection === null ? true : selection.has(filePath)
+        var deliverableFiles = producedFiles.filter(function (file) {
+          return file.group === 'deliverable'
+        })
+        var processFiles = producedFiles.filter(function (file) {
+          return file.group !== 'deliverable'
+        })
+        var producedGroups = choice.producedGroups || { deliverable: false, process: false }
+        var groupBytes = function (members) {
+          return members.reduce(function (total, file) {
+            return total + (typeof file.bytes === 'number' ? file.bytes : 0)
+          }, 0)
         }
-        var selectedCount =
-          selection === null
-            ? producedFiles.length
-            : producedFiles.filter(function (file) {
-                return selection.has(file.path)
-              }).length
-        var toggleFile = function (filePath) {
-          var current = new Set(
-            selection === null
-              ? producedFiles.map(function (file) {
-                  return file.path
-                })
-              : selection,
-          )
-          if (current.has(filePath)) current.delete(filePath)
-          else current.add(filePath)
-          var next =
-            current.size === producedFiles.length
-              ? null
-              : producedFiles
-                  .filter(function (file) {
-                    return current.has(file.path)
-                  })
-                  .map(function (file) {
-                    return file.path
-                  })
-          set({ producedPaths: next })
-        }
-        var producedDetail = withDir
-          ? text.scopeIncluded
-          : produced === null || produced === undefined
-            ? scopeLoading
-              ? text.scopeLoading
-              : ''
-            : produced.state === 'listed'
-              ? text.scopeSelected(selectedCount, producedFiles.length)
-              : produced.state === 'none'
-                ? text.scopeProducedNone
-                : text.scopeProducedUnavailable
-        rows.push(
-          React.createElement(
+        var groupRow = function (key, label, members) {
+          if (members.length === 0) return null
+          return React.createElement(
             'label',
             {
-              key: 'produced',
+              key: 'group-' + key,
               style: {
                 display: 'flex',
                 gap: '8px',
                 alignItems: 'flex-start',
                 padding: '4px 0',
-                cursor: canProduced && !withDir && !busy ? 'pointer' : 'not-allowed',
-                opacity: canProduced ? 1 : 0.6,
+                cursor: !busy ? 'pointer' : 'not-allowed',
               },
             },
             [
               React.createElement('input', {
                 key: 'box',
                 type: 'checkbox',
-                checked: withFiles,
-                disabled: !canProduced || withDir || busy,
+                checked: producedGroups[key] === true,
+                disabled: busy,
                 onChange: function () {
-                  set({ producedFiles: !withFiles })
+                  var next = Object.assign({}, producedGroups)
+                  next[key] = !producedGroups[key]
+                  set({ producedGroups: next })
                 },
                 style: { marginTop: '2px' },
               }),
               React.createElement('span', { key: 'copy', style: { display: 'block', fontSize: '13px', lineHeight: '20px', flex: 1 } }, [
-                React.createElement('span', { key: 'label' }, text.scopeProduced),
+                React.createElement('span', { key: 'label' }, label),
                 React.createElement(
                   'span',
                   { key: 'detail', style: { display: 'block', fontSize: '11px', lineHeight: '16px', opacity: 0.75 } },
-                  producedDetail,
+                  text.scopeGroupDetail(members.length, formatBytes(groupBytes(members))),
                 ),
               ]),
             ],
-          ),
-        )
-        // Per-file selection: the user can leave tooling (scripts) behind.
-        if (withFiles && !withDir && producedFiles.length > 0) {
-          var groups = [
-            { key: 'deliverable', label: text.scopeDeliverables, members: [] },
-            { key: 'process', label: text.scopeProcess, members: [] },
-          ]
-          for (var fileIndex = 0; fileIndex < producedFiles.length; fileIndex += 1) {
-            var entry = producedFiles[fileIndex]
-            groups[entry.group === 'deliverable' ? 0 : 1].members.push(entry)
-          }
-          var listChildren = []
-          for (var groupIndex = 0; groupIndex < groups.length; groupIndex += 1) {
-            var group = groups[groupIndex]
-            if (group.members.length === 0) continue
-            listChildren.push(
+          )
+        }
+        if (produced === null || produced === undefined) {
+          if (scopeLoading) {
+            rows.push(
               React.createElement(
                 'div',
-                {
-                  key: 'g-' + group.key,
-                  style: { fontSize: '11px', lineHeight: '16px', fontWeight: 600, opacity: 0.7, marginTop: '4px' },
-                },
-                group.label + '（' + group.members.length + '）',
+                { key: 'produced-loading', style: { padding: '4px 0', fontSize: '11px', lineHeight: '16px', opacity: 0.7 } },
+                text.scopeLoading,
               ),
             )
-            for (var memberIndex = 0; memberIndex < group.members.length; memberIndex += 1) {
-              var member = group.members[memberIndex]
-              listChildren.push(
-                React.createElement(
-                  'label',
-                  {
-                    key: 'f-' + member.path,
-                    style: {
-                      display: 'flex',
-                      gap: '6px',
-                      alignItems: 'flex-start',
-                      padding: '1px 0 1px 20px',
-                      fontSize: '11px',
-                      lineHeight: '16px',
-                      cursor: busy ? 'not-allowed' : 'pointer',
-                    },
-                  },
-                  [
-                    React.createElement('input', {
-                      type: 'checkbox',
-                      checked: fileSelected(member.path),
-                      disabled: busy,
-                      onChange: function () {
-                        toggleFile(member.path)
-                      },
-                      style: { marginTop: '1px' },
-                    }),
-                    React.createElement(
-                      'span',
-                      { style: { wordBreak: 'break-all', opacity: 0.9 } },
-                      member.path.split(/[\\/]/).pop() +
-                        (typeof member.bytes === 'number' ? ' (' + formatBytes(member.bytes) + ')' : ''),
-                    ),
-                  ],
-                ),
-              )
-            }
           }
-          rows.push(React.createElement('div', { key: 'produced-list', style: { margin: '0 0 2px 22px' } }, listChildren))
+        } else if (produced.state !== 'listed') {
+          rows.push(
+            React.createElement(
+              'div',
+              { key: 'produced-empty', style: { padding: '4px 0', fontSize: '11px', lineHeight: '16px', opacity: 0.7 } },
+              produced.state === 'none' ? text.scopeProducedNone : text.scopeProducedUnavailable,
+            ),
+          )
+        } else {
+          rows.push(groupRow('process', text.scopeProcess, processFiles))
+          rows.push(groupRow('deliverable', text.scopeDeliverables, deliverableFiles))
         }
 
         // 4. everything else, merged into one option: attachment objects,
@@ -1087,16 +1025,20 @@ window.__ModuleLoader__.load({
         var text = labels(ctx)
         status.set('busy')
         message.set('')
-        // `producedPaths: null` means "every listed file"; an explicit array narrows
-        // it, and an empty array would delete nothing (so the option is dropped).
-        var selectedPaths = Array.isArray(selected && selected.producedPaths) ? selected.producedPaths : null
-        var wantsFiles = Boolean(selected && selected.producedFiles) && (selectedPaths === null || selectedPaths.length > 0)
+        // Two group rows only: a group is either fully selected or not at all. The
+        // Host re-derives the list and re-checks every file for sharing.
+        var groups = (selected && selected.producedGroups) || {}
+        var wanted = {
+          deliverable: groups.deliverable === true,
+          process: groups.process === true,
+        }
+        var wantsFiles = wanted.deliverable || wanted.process
         postJson('/delete', {
           sessionId: request.sessionId,
           scope: {
             workingDirectory: Boolean(selected && selected.workingDirectory),
             producedFiles: wantsFiles,
-            producedPaths: wantsFiles && selectedPaths !== null ? selectedPaths : undefined,
+            producedGroups: wantsFiles ? wanted : undefined,
             extras: Boolean(selected && selected.extras),
           },
         }).then(function (result) {
@@ -1132,7 +1074,7 @@ window.__ModuleLoader__.load({
         if (dialogReady.value) {
           status.set('idle')
           message.set('')
-          choice.set({ workingDirectory: false, producedFiles: false, producedPaths: null, extras: false })
+          choice.set({ workingDirectory: false, producedGroups: { deliverable: false, process: false }, extras: false })
           pending.set(request)
           loadScope(sessionId)
           return

@@ -720,6 +720,34 @@ process.stdout.write('delete scope: per-file selection and deliverable/process g
   ok('per-file selection: only selected paths deleted, a forged path is ignored')
 }
 
+process.stdout.write('delete scope: group selection (process only)\n')
+{
+  const work = await mkdtemp(path.join(tmpdir(), 'dsh-delete-work-'))
+  const deliverable = path.join(work, 'out.xlsx')
+  const tooling = path.join(work, 'gen.py')
+  await writeFile(deliverable, 'd')
+  await writeFile(tooling, 'p')
+
+  const fixture = await makeHome()
+  const { ctx, state } = makeHost(fixture)
+  state.persistence[SESSION_ID] = { cwd: work }
+  state.eventsById[SESSION_ID] = [
+    { seq: 0, type: 'tool/call', data: { name: 'present', arguments: JSON.stringify({ file_path: deliverable }) } },
+    { seq: 1, type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: tooling }) } },
+  ]
+
+  const result = await plugin.deleteConversation(ctx, fakeState(fixture), SESSION_ID, {
+    scope: { producedFiles: true, producedGroups: { deliverable: false, process: true } },
+  })
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.removed.producedFiles.map((entry) => path.basename(entry)), ['gen.py'])
+  assert.equal(await exists(deliverable), true, 'a group that was not selected stays')
+  assert.equal(await exists(tooling), false, 'the selected group is deleted')
+  await rm(work, { recursive: true, force: true })
+  await rm(fixture.home, { recursive: true, force: true })
+  ok('group selection deletes only the checked group')
+}
+
 process.stdout.write('doctor report\n')
 {
   const fixture = await makeHome()
