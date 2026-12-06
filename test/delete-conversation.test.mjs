@@ -183,7 +183,13 @@ function makeHost({ home, sessionsRoot, names = ['storageDomain', 'workspaceRegi
           : { header: { id, cwd: state.persistence[id].cwd }, sizeBytes: 2048 },
       list: async () =>
         Object.entries(state.persistence).map(([id, value]) => ({
-          header: { id, cwd: value.cwd, parentSession: value.parentSession },
+          header: {
+            id,
+            cwd: value.cwd,
+            parentSession: value.parentSession,
+            origin: value.origin,
+            isSeeded: value.isSeeded === true,
+          },
         })),
       open: async (id) => {
         const events = state.eventsById[id] ?? []
@@ -523,6 +529,7 @@ process.stdout.write('delete scope: "other" removes unshared attachments, subage
   const HEX_A = 'a1'.repeat(32)
   const HEX_B = 'b2'.repeat(32)
   const CHILD_ID = 'session-cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const FORK_ID = 'session-ffffffff-ffff-4fff-8fff-ffffffffffff'
   const OTHER_SESSION = 'session-oooooooo-oooo-4ooo-8ooo-oooooooooooo'
 
   const fixture = await makeHome()
@@ -551,7 +558,9 @@ process.stdout.write('delete scope: "other" removes unshared attachments, subage
   })
   state.eventsById[SESSION_ID] = [block(HEX_A, 'a.xlsx', 10), block(HEX_B, 'b.png', 20)]
   state.persistence[SESSION_ID] = {}
-  state.persistence[CHILD_ID] = { parentSession: SESSION_ID }
+  state.persistence[CHILD_ID] = { parentSession: SESSION_ID, origin: 'subagent' }
+  // A fork also carries parentSession; it must never be treated as a child.
+  state.persistence[FORK_ID] = { parentSession: SESSION_ID, isSeeded: true }
   state.persistence[OTHER_SESSION] = {}
   state.schedules.set('task-1', { id: 'task-1', prompt: 'ping', target: { sessionId: SESSION_ID } })
   state.schedules.set('task-2', { id: 'task-2', prompt: 'unrelated' })
@@ -562,7 +571,7 @@ process.stdout.write('delete scope: "other" removes unshared attachments, subage
   assert.deepEqual(
     report.extras.subagents.map((entry) => entry.id),
     [CHILD_ID],
-    'the subagent session is attributed to its parent',
+    'only the subagent session is attributed to its parent, not the fork',
   )
   assert.equal(report.extras.schedules.count, 1, 'only the task mentioning this session counts')
 
@@ -578,6 +587,69 @@ process.stdout.write('delete scope: "other" removes unshared attachments, subage
   assert.equal(await exists(childDir), false, 'the subagent session log is gone')
   await rm(fixture.home, { recursive: true, force: true })
   ok('other: unshared attachment + subagent + schedule removed; shared attachment kept')
+}
+
+process.stdout.write('delete scope: a produced file another session references is kept\n')
+{
+  const work = await mkdtemp(path.join(tmpdir(), 'dsh-delete-work-'))
+  const sharedFile = path.join(work, 'shared.txt')
+  const ownFile = path.join(work, 'own.txt')
+  await writeFile(sharedFile, 'S')
+  await writeFile(ownFile, 'O')
+
+  const fixture = await makeHome()
+  const { ctx, state } = makeHost(fixture)
+  const OTHER = 'session-oooooooo-oooo-4ooo-8ooo-oooooooooooo'
+  state.persistence[SESSION_ID] = { cwd: work }
+  state.persistence[OTHER] = {}
+  // The other session names the file in its log, JSON-escaped.
+  const otherDir = path.join(fixture.sessionsRoot, '--D-other--', OTHER)
+  await mkdir(otherDir, { recursive: true })
+  await writeFile(path.join(otherDir, 'session.v4.jsonl'), `{"path":"${sharedFile.replace(/\\/g, '\\\\')}"}`)
+
+  state.eventsById[SESSION_ID] = [
+    { seq: 0, type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: sharedFile }) } },
+    { seq: 1, type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: ownFile }) } },
+  ]
+
+  const result = await plugin.deleteConversation(ctx, fakeState(fixture), SESSION_ID, {
+    scope: { producedFiles: true },
+  })
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.removed.producedFiles.map((entry) => path.basename(entry)), ['own.txt'])
+  assert.deepEqual(result.removed.producedFilesSkipped.map((entry) => path.basename(entry)), ['shared.txt'])
+  assert.equal(await exists(sharedFile), true, 'the file another session references survives')
+  assert.equal(await exists(ownFile), false, 'the private file is gone')
+  await rm(work, { recursive: true, force: true })
+  await rm(fixture.home, { recursive: true, force: true })
+  ok('produced file referenced by another session is kept and reported')
+}
+
+process.stdout.write('delete scope: a directory another session references is refused\n')
+{
+  const work = await mkdtemp(path.join(tmpdir(), 'dsh-delete-work-'))
+  const inside = path.join(work, 'a.txt')
+  await writeFile(inside, 'x')
+
+  const fixture = await makeHome()
+  const { ctx, state } = makeHost(fixture)
+  const OTHER = 'session-pppppppp-pppp-4ppp-8ppp-pppppppppppp'
+  state.persistence[SESSION_ID] = { cwd: work }
+  state.persistence[OTHER] = {}
+  const otherDir = path.join(fixture.sessionsRoot, '--D-other--', OTHER)
+  await mkdir(otherDir, { recursive: true })
+  await writeFile(path.join(otherDir, 'session.v4.jsonl'), `{"note":"${inside.replace(/\\/g, '\\\\')}"}`)
+
+  await assert.rejects(
+    () =>
+      plugin.deleteConversation(ctx, fakeState(fixture), SESSION_ID, { scope: { workingDirectory: true } }),
+    (error) => error.code === 'workdir-refused',
+  )
+  assert.equal(await exists(work), true, 'the referenced directory survives')
+  assert.equal(await exists(fixture.logDir), true, 'and the session log is untouched too')
+  await rm(work, { recursive: true, force: true })
+  await rm(fixture.home, { recursive: true, force: true })
+  ok('workdir-refused when another session referenced a file inside it')
 }
 
 process.stdout.write('doctor report\n')

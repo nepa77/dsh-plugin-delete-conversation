@@ -1,6 +1,6 @@
 {
   "plugin": "dsh-plugin-delete-conversation",
-  "pluginVersion": "0.2.1",
+  "pluginVersion": "0.2.2",
   "adaptedFor": {
     "capturedAt": "2026-12-06",
     "dshBuild": "DSH desktop nightly (profile 'desktop'), captured from the live inspector surface of the running Host and Client plus the installed upgrade guide",
@@ -130,6 +130,15 @@
       "code": "src/index.js: attachmentObjectPath(), removeAttachmentObjects(), findSharedAttachmentIds()",
       "failureMode": "optional — if fileHostPath is absent the derived path is used; if neither works the object is reported as skipped instead of guessed",
       "observed": "present; layout confirmed against 357 real objects (137.8 MB) and a live session id"
+    },
+    {
+      "id": "cross-session reference scan",
+      "where": "host",
+      "access": "readSessionLogText() over every *other* stored Session's log; needleVariants(); scanOtherSessionLogs()",
+      "expected": "A reference is any occurrence of the needle in another Session's log text. Windows paths must be searched in JSON-escaped form too (a log stores D:\\\\x, not D:\\x), and forward-slash spellings as well. The log is append-only MULTI-FRAME zstd: every magic-delimited frame is decompressed. readSessionLogText returns null when it cannot decode a log (too large, zstd unavailable), and callers MUST treat that as 'might reference everything': keep the file/object, refuse the directory, and report why.",
+      "code": "src/index.js: readSessionLogText(), needleVariants(), scanOtherSessionLogs(), filterSharedProducedFiles(), dirReferencedByOthers()",
+      "failureMode": "optional — without the scan, shared attachments and files would be deleted and shared working directories removed; the shipped behaviour instead keeps/refuses",
+      "observed": "added in 0.2.2; the JSON-escaped variant and the multi-frame requirement were both found by probing real logs (a single-shot decompress had produced a wrong 'file not mentioned' conclusion)"
     },
     {
       "id": "domain:schedule",

@@ -51,7 +51,7 @@ const path = require('node:path')
 
 const PACKAGE_NAME = 'dsh-plugin-delete-conversation'
 const ROUTE_PREFIX = '/dsh-plugin-delete-conversation'
-const VERSION = '0.2.1'
+const VERSION = '0.2.2'
 const ADAPTED_FOR = 'DSH 0.2.2-rc.5 (desktop profile)'
 /**
  * A custom header cannot be set by a cross-origin page without a CORS preflight,
@@ -404,22 +404,26 @@ function attachmentObjectPath(ctx, state, ref) {
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 
 /**
- * Read a Session log as text. The append-only log is a sequence of independent
- * zstd frames, so a single-shot decompress returns only the first append; every
- * magic-delimited frame is decompressed here. Used only for the reference scan
- * that protects shared attachment objects — never for the delete decision itself.
+ * Read a Session log as text, or `null` when it cannot be decoded (unreadable
+ * file, too large, zstd unavailable). The append-only log is a sequence of
+ * independent zstd frames, so a single-shot decompress returns only the first
+ * append; every magic-delimited frame is decompressed here. Used only for the
+ * reference scan that protects other Sessions — never for the delete decision.
  */
 async function readSessionLogText(dir, maxBytes = 96 * 1024 * 1024) {
-  const names = await fs.readdir(dir).catch(() => [])
+  const names = await fs.readdir(dir).catch(() => null)
+  if (names === null) return ''
   const log = names.find((name) => name.startsWith('session.v') && name.includes('jsonl'))
   if (log === undefined) return ''
   const file = path.join(dir, log)
-  const info = await fs.stat(file).catch(() => undefined)
-  if (!info?.isFile() || info.size > maxBytes) return ''
-  const raw = await fs.readFile(file)
+  const info = await fs.stat(file).catch(() => null)
+  if (info === null) return ''
+  if (!info.isFile() || info.size > maxBytes) return null
+  const raw = await fs.readFile(file).catch(() => null)
+  if (raw === null) return null
   if (!file.endsWith('.zstd')) return raw.toString('utf8')
   const decompress = safeGet(() => require('node:zlib').zstdDecompressSync, undefined)
-  if (typeof decompress !== 'function') return ''
+  if (typeof decompress !== 'function') return null
   const starts = []
   let at = raw.indexOf(ZSTD_MAGIC, 0)
   while (at !== -1) {
@@ -438,34 +442,80 @@ async function readSessionLogText(dir, maxBytes = 96 * 1024 * 1024) {
   return Buffer.concat(parts).toString('utf8')
 }
 
+/** A Windows path appears JSON-escaped (`D:\\\\x`) inside the JSONL events. */
+function needleVariants(needle) {
+  const variants = new Set([needle, needle.replace(/\\/g, '\\\\')])
+  if (needle.includes('\\')) variants.add(needle.replace(/\\/g, '/'))
+  return [...variants]
+}
+
 /**
- * Attachment objects are content-addressed, so a fork or a repeated upload shares
- * the same object. An id is only deletable when no other stored Session refers to it.
+ * Look for `needles` in every other stored Session's log.
+ *
+ * `unreadable` counts Sessions whose log could not be decoded. Callers must treat
+ * that as "might reference everything": keeping a file or an object is always
+ * preferable to breaking another Session.
  */
-async function findSharedAttachmentIds(ctx, state, excludedSessionIds, ids) {
-  const shared = new Set()
-  if (ids.length === 0) return shared
+async function scanOtherSessionLogs(ctx, state, excludedSessionIds, needles) {
+  const result = { found: new Set(), unreadable: 0, scanned: 0 }
+  if (needles.length === 0) return result
+  const variants = new Map(needles.map((needle) => [needle, needleVariants(needle)]))
   const persistence = ctx.get('sessionPersistence')
   const snapshots = await Promise.resolve()
     .then(() => (typeof persistence?.list === 'function' ? persistence.list() : []))
     .catch(() => [])
   for (const snapshot of snapshots ?? []) {
-    if (shared.size >= ids.length) break
     const id = snapshot?.header?.id
     if (typeof id !== 'string' || excludedSessionIds.has(id)) continue
     const dirs = await findSessionDirs(state, id)
+    if (dirs.length === 0) continue
+    let text = ''
+    let unreadable = false
     for (const dir of dirs) {
-      const text = await readSessionLogText(dir)
-      if (text.length === 0) continue
-      for (const candidate of ids) {
-        if (!shared.has(candidate) && text.includes(candidate)) shared.add(candidate)
+      const part = await readSessionLogText(dir)
+      if (part === null) {
+        unreadable = true
+        continue
       }
+      text += part
+    }
+    if (unreadable) {
+      result.unreadable += 1
+      continue
+    }
+    result.scanned += 1
+    for (const needle of needles) {
+      if (result.found.has(needle)) continue
+      if (variants.get(needle).some((variant) => text.includes(variant))) result.found.add(needle)
     }
   }
-  return shared
+  return result
 }
 
-/** Subagent Sessions whose header names this Session as their parent. */
+/** Kept files among `files` that no other Session references. */
+async function filterSharedProducedFiles(ctx, state, excludedSessionIds, files) {
+  const scan = await scanOtherSessionLogs(ctx, state, excludedSessionIds, files.map((file) => file.path))
+  if (scan.unreadable > 0) {
+    return { kept: [], skipped: files.map((file) => file.path), unreadable: scan.unreadable }
+  }
+  const keep = files.filter((file) => !scan.found.has(file.path))
+  const skipped = files.filter((file) => scan.found.has(file.path)).map((file) => file.path)
+  return { kept: keep, skipped, unreadable: 0 }
+}
+
+/** Number of other Sessions whose log references a path inside `dir`. */
+async function dirReferencedByOthers(ctx, state, excludedSessionIds, dir) {
+  const needle = dir.endsWith(path.sep) ? dir : dir + path.sep
+  return await scanOtherSessionLogs(ctx, state, excludedSessionIds, [needle])
+}
+
+/**
+ * Subagent Sessions whose header names this Session as their parent.
+ *
+ * A fork is NOT a child: forks are seeded Sessions that can carry `parentSession`
+ * too, and deleting a fork because its source was deleted would destroy data the
+ * user deliberately kept. Only `origin === 'subagent'` (and not seeded) recurses.
+ */
 async function listChildSessions(ctx, sessionId) {
   const persistence = ctx.get('sessionPersistence')
   const snapshots = await Promise.resolve()
@@ -476,6 +526,7 @@ async function listChildSessions(ctx, sessionId) {
     const header = snapshot?.header
     if (header === null || typeof header !== 'object') continue
     if (header.parentSession !== sessionId || typeof header.id !== 'string') continue
+    if (header.origin !== 'subagent' || header.isSeeded === true) continue
     children.push({ id: header.id, cwd: typeof header.cwd === 'string' ? header.cwd : null, origin: header.origin })
   }
   return children
@@ -527,12 +578,17 @@ async function removeSchedulesFor(ctx, sessionId) {
 /** Delete the unshared attachment objects among `refs`; report what was skipped. */
 async function removeAttachmentObjects(ctx, state, refs, excludedSessionIds) {
   const ids = refs.map((ref) => ref.attachmentId)
-  const shared = await findSharedAttachmentIds(ctx, state, excludedSessionIds, ids)
+  if (ids.length === 0) return { deleted: [], skipped: [], bytes: 0, unreadable: 0 }
+  const scan = await scanOtherSessionLogs(ctx, state, excludedSessionIds, ids)
+  if (scan.unreadable > 0) {
+    // One unreadable log could hold a reference to any of them: keep everything.
+    return { deleted: [], skipped: ids, bytes: 0, unreadable: scan.unreadable }
+  }
   const deleted = []
-  const skipped = [...shared]
+  const skipped = [...scan.found]
   let bytes = 0
   for (const ref of refs) {
-    if (shared.has(ref.attachmentId)) continue
+    if (scan.found.has(ref.attachmentId)) continue
     const target = attachmentObjectPath(ctx, state, ref)
     if (target === undefined) {
       skipped.push(ref.attachmentId)
@@ -548,7 +604,7 @@ async function removeAttachmentObjects(ctx, state, refs, excludedSessionIds) {
       skipped.push(ref.attachmentId)
     }
   }
-  return { deleted, skipped, bytes }
+  return { deleted, skipped, bytes, unreadable: 0 }
 }
 
 /** Refuse paths whose deletion would break DSH or the machine. */
@@ -893,6 +949,7 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
     domainGlobalFields: [],
     workdir: null,
     producedFiles: [],
+    producedFilesSkipped: [],
     extras: null,
   }
 
@@ -924,11 +981,33 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
   let renamedWorkdir
   let producedPlan = []
   let extrasPlan
+  let childSessionIds = []
   if (wantsWorkdir || wantsProduced || wantsExtras) {
     const report = await buildScopeReport(ctx, state, sessionId)
+    if (wantsExtras) extrasPlan = report.extras
+    // Children are about to be deleted with this Session, so their references do
+    // not count as "another session" for the share checks below.
+    childSessionIds = (report.extras?.subagents ?? [])
+      .map((child) => child?.id)
+      .filter((id) => typeof id === 'string')
+    const excluded = new Set([sessionId, ...childSessionIds])
     if (wantsWorkdir) {
       if (report.workdir.blocked !== null) {
         throw codedError('workdir-refused', `the working directory cannot be deleted: ${report.workdir.blocked.message}`)
+      }
+      // Deleting a directory another Session referenced would silently break it.
+      const referenced = await dirReferencedByOthers(ctx, state, excluded, report.workdir.path)
+      if (referenced.unreadable > 0) {
+        throw codedError(
+          'workdir-refused',
+          `${referenced.unreadable} session log(s) could not be read, so this directory cannot be proven unused; nothing was deleted`,
+        )
+      }
+      if (referenced.found.size > 0) {
+        throw codedError(
+          'workdir-refused',
+          'another session references files inside this directory; nothing was deleted',
+        )
       }
       const stamp = new Date().toISOString().replace(/[:.]/g, '-')
       const renamed = `${report.workdir.path}.dsh-deleting-${stamp}`
@@ -949,7 +1028,6 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
         warnings.push(`no produced files could be listed (${report.producedFiles.note ?? report.producedFiles.state})`)
       }
     }
-    if (wantsExtras) extrasPlan = report.extras
   }
 
   // ---- 0. stop live work, write the durable gate, let derived state clean up
@@ -1013,6 +1091,14 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
     )
   }
   for (const failure of failures) warnings.push(`partially removed: ${failure}`)
+  // A per-cwd bucket that becomes empty is a leftover of the deleted Session; drop
+  // it so the sessions tree has no hollow shell (its siblings are untouched).
+  for (const directory of removed.logDirectories) {
+    const bucket = path.dirname(directory)
+    if (path.dirname(bucket) === bucket) continue
+    const left = await fs.readdir(bucket).catch(() => null)
+    if (left !== null && left.length === 0) await fs.rmdir(bucket).catch(() => {})
+  }
   if (directories.length === 0) {
     warnings.push('no durable log directory was found for this session (it may never have been materialized)')
   } else {
@@ -1144,7 +1230,16 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
       )
     }
   } else if (producedPlan.length > 0) {
-    for (const file of producedPlan) {
+    // A file another Session wrote or read stays: deleting it would break that one.
+    const excluded = new Set([sessionId, ...childSessionIds])
+    const filtered = await filterSharedProducedFiles(ctx, state, excluded, producedPlan)
+    removed.producedFilesSkipped = filtered.skipped
+    if (filtered.unreadable > 0) {
+      warnings.push(`${filtered.unreadable} session log(s) could not be read, so no produced file was removed`)
+    } else if (filtered.skipped.length > 0) {
+      warnings.push(`${filtered.skipped.length} produced file(s) were kept because another session references them`)
+    }
+    for (const file of filtered.kept) {
       try {
         await fs.rm(file.path, { force: true })
         removed.producedFiles.push(file.path)
@@ -1197,6 +1292,11 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
     // Content-addressed objects shared with a fork or another Session are kept.
     const excluded = new Set([sessionId, ...removedExtras.subagents])
     removedExtras.attachments = await removeAttachmentObjects(ctx, state, extras.attachments?.refs ?? [], excluded)
+    if (removedExtras.attachments.unreadable > 0) {
+      warnings.push(
+        `${removedExtras.attachments.unreadable} session log(s) could not be read, so no attachment object was removed`,
+      )
+    }
     if (removedExtras.attachments.skipped.length > 0) {
       warnings.push(
         `${removedExtras.attachments.skipped.length} attachment object(s) were kept because another session still references them or they are not on disk`,

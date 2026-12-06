@@ -7,7 +7,7 @@ description: 当「删除会话」插件的菜单行不工作、消失或报错�
 
 Harness 的插件接口不承诺长期稳定，而本插件必须触碰一些 Harness 没有当作公开 API 的内部能力（会话持久化的磁盘布局、工作区存储域、会话停止路径）。因此它按"随时可以重新适配"来设计：宿主半边不导入任何 `@deepseek-ai/*` 包，所有能力都用 `ctx.get(名称)` 取用并做能力检测；也不声明 `@deepseek-ai/dsh-*` 的 peer 依赖，升级不会因为版本门被拒绝加载。
 
-**版本 0.2.1。** 本插件不与其他 bundle 共享代码，所以 Harness 升级只会影响 `compat/expected-surface.json` 里列出的那些接口面。
+**版本 0.2.2。** 本插件不与其他 bundle 共享代码，所以 Harness 升级只会影响 `compat/expected-surface.json` 里列出的那些接口面。
 
 ## 收到问题报告时的第一步
 
@@ -105,16 +105,16 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 | 概念 | 数据来源 | 关键约束 |
 |---|---|---|
 | 工作目录 | `sessionPersistence.stat(id).header.cwd` | 必须是绝对路径且存在；护栏见上表；被别的会话共用时禁止；删除前先改名（可回滚） |
-| 产出文件 | `sessionPersistence.open(id,'read')` 的事件流 | 只取"写文件类工具调用"的参数路径 + `file`/`image` 块的 `attachment.name` 对上工作目录里真实存在的文件；解析不出来就如实显示"无法列出"，不猜 |
+| 产出文件 | `sessionPersistence.open(id,'read')` 的事件流 | 只取"写文件类工具调用"的参数路径 + `file`/`image` 块的 `attachment.name` 对上工作目录里真实存在的文件；**再查一遍其它会话的日志**，被写过/读过的一律保留；解析不出来就如实显示"无法列出"，不猜 |
 | 其他·附件 | 事件流里 `block.attachment.attachmentId` | `sha256:<hex>` → `attachments/v1/objects/<hex[0:2]>/<hex>`（先试 `attachments.fileHostPath`）。**删除前必须把 id 放到其它所有会话日志里查一遍**：日志是追加式多帧 zstd，`readSessionLogText()` 逐帧解压；被引用的对象保留 |
-| 其他·子会话 | `sessionPersistence.list()` 的 `header.parentSession` | 子会话是独立会话（探针实测 56 个会话里 24 个 `origin:"subagent"`）；递归删除，深度上限 8；**不删**子会话的 cwd（通常与父会话共用） |
+| 其他·子会话 | `sessionPersistence.list()` 的 `header.parentSession` | 只有 `origin === 'subagent'` 且 `isSeeded !== true` 才算子会话（探针实测 56 个会话里 24 个 `origin:"subagent"`）。**分叉也可能带 `parentSession`，绝不能当子会话删**；递归深度上限 8；**不删**子会话的 cwd |
 | 其他·定时任务 | `schedule` 域 v1 的 `tasks` 表（`<dshHome>/storages/schedule.json`） | 只删记录 JSON 里出现该会话 id 的任务；解析不到任务表时视为 0 个 |
 
 三条硬性行为：
 
 - **顺序**：先 `rename` 工作目录 → 删会话数据 → 删改名的目录 → 处理「其他」。改不动就直接中止（此时删了 0 个文件）；会话数据中途失败会把目录改回原名。
 - **不信任客户端**：浏览器只提交三个布尔值（`scope.workingDirectory` / `scope.producedFiles` / `scope.extras`），清单由宿主在删除时重新解析并逐项校验。
-- **附件按引用计数**：独占才删，共享保留，并在 `removed.extras.attachments.skipped` 里报告。
+- **一切共享都保留**：附件按 id、产出文件按路径（含 JSON 转义写法）在其它会话日志里比对；只要有一个日志解不出来，就整体按"可能共享"处理（保留 + 拒绝 + 报告）。
 
 ## 改动点
 
@@ -122,7 +122,8 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 |---|---|---|
 | `src/index.js` | `deleteConversation()` | 删除步骤与顺序；归档前置 + 失败回滚闸门；范围删除 |
 | `src/index.js` | `buildScopeReport()`、`workdirGuard()`、`measureDirectory()`、`findSessionsSharingCwd()` | 删除范围的可行性、护栏与预览数据 |
-| `src/index.js` | `collectAttachmentRefs()`、`attachmentObjectPath()`、`removeAttachmentObjects()`、`findSharedAttachmentIds()`、`readSessionLogText()` | 「其他」里的附件对象与跨会话引用计数（多帧 zstd 只用于这里） |
+| `src/index.js` | `collectAttachmentRefs()`、`attachmentObjectPath()`、`removeAttachmentObjects()`、`readSessionLogText()` | 「其他」里的附件对象与跨会话引用计数（多帧 zstd 只用于这里） |
+| `src/index.js` | `scanOtherSessionLogs()`、`needleVariants()`、`filterSharedProducedFiles()`、`dirReferencedByOthers()` | 跨会话引用扫描：产出文件按路径、工作目录按目录前缀；解不出来的日志一律按"可能共享"处理 |
 | `src/index.js` | `listChildSessions()`、`scheduleTasksTable()`、`listSchedulesFor()`、`removeSchedulesFor()` | 「其他」里的子会话与定时任务 |
 | `src/index.js` | `readSessionEvents()`、`extractProducedFiles()`、`resolveProducedFiles()` | 从会话事件里找产出文件 |
 | `src/index.js` | `buildDoctorReport()` | 依赖面清单；**新增依赖面必须同时加进这里** |
