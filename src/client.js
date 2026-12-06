@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '0.1.8'
+    var VERSION = '0.1.9'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -160,6 +160,27 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /**
+     * A stable subscription hook for one of this plugin's sources. React 18's
+     * useSyncExternalStore is the canonical path; the state+effect fallback keeps an
+     * older renderer working. The branch is chosen once at load, so the hook order
+     * inside either implementation never changes.
+     */
+    var useSource =
+      typeof React.useSyncExternalStore === 'function'
+        ? function (source) {
+            return React.useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
+          }
+        : function (source) {
+            var pair = React.useState(source.getSnapshot())
+            React.useEffect(function () {
+              return source.subscribe(function () {
+                pair[1](source.getSnapshot())
+              })
+            }, [source])
+            return pair[0]
+          }
+
     function localeId(ctx) {
       var candidates = []
       try {
@@ -205,6 +226,7 @@ window.__ModuleLoader__.load({
           deleted: '已删除会话',
           restartHint: '该会话仍在 DSH 内存中，重启 DSH 后从列表消失',
           busyMenu: '正在删除…',
+          dialogFailed: '确认框渲染失败',
           armed: '再次点击确认删除',
           idle: '删除会话',
         }
@@ -223,6 +245,7 @@ window.__ModuleLoader__.load({
         deleted: 'Session deleted',
         restartHint: 'Still held in DSH memory; restart DSH to drop it from the list',
         busyMenu: 'Deleting…',
+        dialogFailed: 'The confirmation dialog failed to render',
         armed: 'Click again to confirm',
         idle: 'Delete session',
       }
@@ -277,18 +300,19 @@ window.__ModuleLoader__.load({
      * confirmation dialog (shell.overlay)
      * ---------------------------------------------------------------- */
 
-    function makeConfirmDialog(ctx) {
+    function makeConfirmDialog(ctx, sources) {
       return function DeleteConversationDialog(props) {
-        var request = props.usePending(function (value) {
-          return value
-        })
+        // Subscribe to this plugin's own sources with React's canonical hook instead
+        // of relying on the renderer's `inject.hooks` → `usePending` convention, so
+        // the dialog re-renders on a click even if that binding changes.
+        // Every hook runs on every render, BEFORE the early return: calling a hook
+        // only once a request exists changes the hook order between renders, and
+        // React then throws on the very click that opens the dialog, which looks
+        // exactly like "nothing happened".
+        var request = useSource(sources.pending)
+        var phase = useSource(sources.status)
+        var note = useSource(sources.message)
         if (request === null) return null
-        var phase = props.useStatus(function (value) {
-          return value
-        })
-        var note = props.useMessage(function (value) {
-          return value
-        })
         var text = labels(ctx)
         var busy = phase === 'busy'
 
@@ -387,6 +411,80 @@ window.__ModuleLoader__.load({
             children,
           ),
         )
+      }
+    }
+
+    /**
+     * Wrap the dialog so a render crash is reported to the Host and shown, instead
+     * of disappearing: an overlay entry that throws renders nothing at all, which is
+     * indistinguishable from "the button does nothing".
+     */
+    function makeGuardedDialog(ctx, sources, report) {
+      var Inner = makeConfirmDialog(ctx, sources)
+      return class DeleteConversationDialogBoundary extends React.Component {
+        constructor(props) {
+          super(props)
+          this.state = { failed: false, reason: '' }
+          this.retry = this.retry.bind(this)
+        }
+
+        static getDerivedStateFromError(error) {
+          return { failed: true, reason: String((error && error.message) || error) }
+        }
+
+        componentDidCatch(error) {
+          report('dialog render failed: ' + String((error && error.message) || error))
+        }
+
+        retry() {
+          this.setState({ failed: false, reason: '' })
+        }
+
+        render() {
+          if (!this.state.failed) return React.createElement(Inner, this.props)
+          var text = labels(ctx)
+          return React.createElement(
+            'div',
+            { className: 'dsh-delete-conversation-scrim' },
+            React.createElement(
+              'div',
+              {
+                className: 'dsh-delete-conversation-card',
+                role: 'alertdialog',
+                'aria-label': text.dialogFailed,
+              },
+              [
+                React.createElement('h2', { key: 'title' }, text.dialogFailed),
+                React.createElement(
+                  'p',
+                  { key: 'reason', className: 'dsh-delete-conversation-failure' },
+                  this.state.reason,
+                ),
+                React.createElement(
+                  'p',
+                  { key: 'hint', className: 'dsh-delete-conversation-hint' },
+                  '该错误已记录在 ' + ROUTE + '/doctor 的 clientStatus 里。',
+                ),
+                React.createElement(
+                  'div',
+                  { key: 'actions', className: 'dsh-delete-conversation-actions' },
+                  [
+                    React.createElement(
+                      'button',
+                      { key: 'cancel', type: 'button', onClick: this.props.cancel },
+                      text.cancel,
+                    ),
+                    React.createElement(
+                      'button',
+                      { key: 'retry', type: 'button', onClick: this.retry },
+                      text.menu,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          )
+        }
       }
     }
 
@@ -491,6 +589,7 @@ window.__ModuleLoader__.load({
       var pending = createSource(null)
       var status = createSource('idle')
       var message = createSource('')
+      var sources = { pending: pending, status: status, message: message }
       var dataActive = { value: false }
       var dialogReady = { value: false }
       var iconReady = { value: false }
@@ -559,6 +658,9 @@ window.__ModuleLoader__.load({
 
       var requestConfirm = function (sessionId, displayTitle) {
         var request = { sessionId: sessionId, displayTitle: displayTitle || sessionId }
+        // Record the click before anything can throw: doctor then shows that the
+        // action fired even if the dialog fails to render.
+        report('dialog-open-requested for ' + request.sessionId)
         if (dialogReady.value) {
           status.set('idle')
           message.set('')
@@ -632,14 +734,15 @@ window.__ModuleLoader__.load({
               id: OVERLAY_ID,
               order: 500,
               inject: function () {
+                // The dialog subscribes to these sources itself, so it needs no
+                // `hooks` face: only the two plain callbacks.
                 return {
-                  hooks: { pending: pending, status: status, message: message },
                   confirm: confirm,
                   cancel: cancel,
                 }
               },
             },
-            makeConfirmDialog(ctx),
+            makeGuardedDialog(ctx, sources, report),
           )
           dialogReady.value = true
           report('dialog registered')

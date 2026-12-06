@@ -7,7 +7,7 @@ description: 当「删除会话」插件的菜单行不工作、消失或报错�
 
 Harness 的插件接口不承诺长期稳定，而本插件必须触碰一些 Harness 没有当作公开 API 的内部能力（会话持久化的磁盘布局、工作区存储域、会话停止路径）。因此它按"随时可以重新适配"来设计：宿主半边不导入任何 `@deepseek-ai/*` 包，所有能力都用 `ctx.get(名称)` 取用并做能力检测；也不声明 `@deepseek-ai/dsh-*` 的 peer 依赖，升级不会因为版本门被拒绝加载。
 
-**版本 0.1.8。** 本插件不与其他 bundle 共享代码，所以 Harness 升级只会影响 `compat/expected-surface.json` 里列出的那些接口面。
+**版本 0.1.9。** 本插件不与其他 bundle 共享代码，所以 Harness 升级只会影响 `compat/expected-surface.json` 里列出的那些接口面。
 
 ## 收到问题报告时的第一步
 
@@ -76,11 +76,13 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 | 发现 | 影响 | 处理 |
 |---|---|---|
 | 可选界面原语用 `typeof x === 'function'` 判断，而 `Modal`/`Button` 是 `forwardRef` 对象 | 确认框注册被跳过，删除退化成浏览器原生 `confirm`——而 doctor 仍报一切正常 | 改为真值判断；确认框改为**无论原语是否存在都注册**，缺失时自绘同形弹窗 |
+| 确认框组件把 `useStatus` / `useMessage` 放在 `if (request === null) return null` **之后** | 条件调用 Hook：`pending` 一变化就触发 React 的 hooks 顺序错误，点"删除会话"看起来毫无反应 | 三个订阅一律在提前 return 之前调用；并改用 `useSyncExternalStore` 直接订阅插件自己的状态源，不再依赖渲染器把 `inject.hooks` 转成 `useXxx` prop |
+| 浮层条目渲染抛错时完全不可见 | 与"按钮没反应"无法区分 | 给确认框包一层错误边界：显示可关闭的诊断卡片，并把 `dialog render failed: …` 记进 `/client-status`；`run` 触发时也会记录 `dialog-open-requested` |
 | doctor 只看宿主侧 | 浏览器半边悄悄坏掉时无人发现 | 浏览器把注册结果 POST 到 `/client-status`，doctor 增加两条 `optional` 检查与 `clientStatus` 字段 |
 | 语言切换后动作文案不更新 | 小瑕疵 | `labels(ctx)` 改为每次 `resolve`/渲染时计算，不再在 apply 时缓存 |
 | 删除进行中仍可再次触发 | 可能重复请求 | `resolve` 在忙碌时返回 `disabled: true` 且标签改为「正在删除…」 |
 
-这些经验适用于任何 DSH UI 插件：**组件导出用真值判断**；**把"注册成功了什么"上报给宿主**，让 doctor 覆盖两半。
+这些经验适用于任何 DSH UI 插件：**组件导出用真值判断**；**Hook 一律无条件调用**；**自己订阅自己的状态，别赌渲染器的 Hook 约定**；**把"注册成功了什么、点击触发到了哪一步"上报给宿主**，让 doctor 覆盖两半而不是只覆盖宿主。
 
 ## 上一次适配的记录（0.2.1-rc.2 → 0.2.2-rc.3）
 

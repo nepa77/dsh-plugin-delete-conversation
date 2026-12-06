@@ -1,6 +1,6 @@
 {
   "plugin": "dsh-plugin-delete-conversation",
-  "pluginVersion": "0.1.8",
+  "pluginVersion": "0.1.9",
   "adaptedFor": {
     "capturedAt": "2026-12-06",
     "dshBuild": "DSH desktop nightly (profile 'desktop'), captured from the live inspector surface of the running Host and Client plus the installed upgrade guide",
@@ -198,10 +198,10 @@
       "id": "client-slot:shell.overlay confirm dialog",
       "where": "client",
       "access": "ctx.slots.inject('shell.overlay', () => ctx.slots.register({ name, id, inject }, Dialog))",
-      "expected": "list slot owned by the shell. The inject face provides hooks from bare getSnapshot/subscribe sources (hooks: { pending, status, message } become usePending/useStatus/useMessage) plus plain callbacks. The dialog renders with Modal({open, onClose, closeLabel, title, description, footer}) and Button({variant:'outline', disabled, onClick}) from @deepseek-ai/dsh-client-ui-primitives when this build exposes them, and otherwise renders its own scrim/card with native buttons, so the confirmation exists in every build. IMPORTANT: those primitives may be forwardRef/memo objects, so detect them by truthiness, never with `typeof x === 'function'`.",
-      "code": "src/client.js: makeConfirmDialog(), OVERLAY_ID = 'delete-conversation-confirm'",
-      "failureMode": "the registration is unconditional: a missing primitive only changes how the dialog looks. If shell.overlay is renamed the confirmation has nowhere to render and must move to the new overlay slot (the client reports dialog=false through /client-status, which doctor shows as client:confirm-dialog).",
-      "observed": "present; registered live (occupant delete-conversation-confirm in shell.overlay); same inject shape as the shipped SessionArchiveConfirmDialog in @deepseek-ai/dsh-client-ui-workspace"
+      "expected": "list slot owned by the shell. This dialog needs NO `hooks` face: it subscribes to the plugin's own getSnapshot/subscribe sources with React.useSyncExternalStore and only takes `confirm` / `cancel` as plain props, so it does not depend on the renderer turning inject.hooks into usePending props. It renders with Modal({open, onClose, closeLabel, title, description, footer}) and Button({variant:'outline', disabled, onClick}) from @deepseek-ai/dsh-client-ui-primitives when exposed, and otherwise renders its own scrim/card with native buttons. Hooks must be called unconditionally before the null early-return, and an error boundary around the entry reports a render failure through /client-status. IMPORTANT: those primitives may be forwardRef/memo objects, so detect them by truthiness, never with `typeof x === 'function'`.",
+      "code": "src/client.js: makeConfirmDialog() with useSource(), makeGuardedDialog(), OVERLAY_ID = 'delete-conversation-confirm'",
+      "failureMode": "the registration is unconditional: a missing primitive only changes how the dialog looks. A render failure shows a diagnostic card and records `dialog render failed: …` in the browser report. If shell.overlay is renamed the confirmation has nowhere to render and must move to the new overlay slot (the client reports dialog=false through /client-status, which doctor shows as client:confirm-dialog).",
+      "observed": "present; registered live (occupant delete-conversation-confirm in shell.overlay). 0.1.8 shipped a conditional-hook bug here (useStatus/useMessage ran after the early return), which made the dialog throw on the opening click and look like 'the button does nothing'; 0.1.9 subscribes with useSyncExternalStore instead."
     },
     {
       "id": "client-slot:sidebar.workspaces.session.menu.item (legacy fallback)",
