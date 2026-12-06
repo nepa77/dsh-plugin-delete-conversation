@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '0.2.6'
+    var VERSION = '0.2.7'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -240,6 +240,12 @@ window.__ModuleLoader__.load({
           scopeGroupDetail: function (count, bytes) {
             return count + ' 个' + (bytes ? ' · ' + bytes : '')
           },
+          scopeProducedAll: function (total) {
+            return '共 ' + total + ' 个'
+          },
+          scopeProducedSelected: function (selected, total) {
+            return '已选 ' + selected + ' / 共 ' + total + ' 个'
+          },
           scopeWorkdirOwned: function (total, exclusive, shared) {
             return '本会话文件 ' + total + ' 个（独占 ' + exclusive + ' · 共用 ' + shared + '）'
           },
@@ -305,6 +311,12 @@ window.__ModuleLoader__.load({
         },
         scopeGroupDetail: function (count, bytes) {
           return count + (bytes ? ' · ' + bytes : '')
+        },
+        scopeProducedAll: function (total) {
+          return total + ' file(s)'
+        },
+        scopeProducedSelected: function (selected, total) {
+          return selected + ' of ' + total + ' selected'
         },
         scopeWorkdirOwned: function (total, exclusive, shared) {
           return 'This session owns ' + total + ' file(s): ' + exclusive + ' exclusive, ' + shared + ' shared'
@@ -558,9 +570,10 @@ window.__ModuleLoader__.load({
             ],
           ),
         )
-        // 3. produced files: two group rows only, so a long session stays readable.
-        //    Checking a group selects every file in it; the Host still re-derives the
-        //    list and drops anything another Session references.
+        // 3. produced files: one parent row with two group rows beneath it.
+        //    Checking the parent selects both groups; each group selects all of its
+        //    files. The Host re-derives the list and drops anything another Session
+        //    references (structured tool-call references only).
         var producedFiles =
           produced !== null && produced !== undefined && produced.state === 'listed' ? produced.files || [] : []
         var deliverableFiles = producedFiles.filter(function (file) {
@@ -575,8 +588,68 @@ window.__ModuleLoader__.load({
             return total + (typeof file.bytes === 'number' ? file.bytes : 0)
           }, 0)
         }
+        var allGroups = producedGroups.process === true && producedGroups.deliverable === true
+        var someGroup = producedGroups.process === true || producedGroups.deliverable === true
+        var selectedFiles =
+          (producedGroups.process === true ? processFiles.length : 0) +
+          (producedGroups.deliverable === true ? deliverableFiles.length : 0)
+        var producedAvailable = produced !== null && produced !== undefined && produced.state === 'listed'
+        var producedBlocked = withDir || !producedAvailable || busy
+
+        rows.push(
+          React.createElement(
+            'label',
+            {
+              key: 'produced',
+              style: {
+                display: 'flex',
+                gap: '8px',
+                alignItems: 'flex-start',
+                padding: '4px 0',
+                cursor: producedBlocked ? 'not-allowed' : 'pointer',
+                opacity: producedAvailable || !withDir ? 1 : 0.6,
+              },
+            },
+            [
+              React.createElement('input', {
+                key: 'box',
+                type: 'checkbox',
+                checked: allGroups,
+                disabled: producedBlocked,
+                ref: function (node) {
+                  if (node) node.indeterminate = someGroup && !allGroups
+                },
+                onChange: function () {
+                  var next = !allGroups
+                  set({ producedGroups: { process: next, deliverable: next } })
+                },
+                style: { marginTop: '2px' },
+              }),
+              React.createElement('span', { key: 'copy', style: { display: 'block', fontSize: '13px', lineHeight: '20px', flex: 1 } }, [
+                React.createElement('span', { key: 'label' }, text.scopeProduced),
+                React.createElement(
+                  'span',
+                  { key: 'detail', style: { display: 'block', fontSize: '11px', lineHeight: '16px', opacity: 0.75 } },
+                  withDir
+                    ? text.scopeIncluded
+                    : produced === null || produced === undefined
+                      ? scopeLoading
+                        ? text.scopeLoading
+                        : ''
+                      : produced.state !== 'listed'
+                        ? produced.state === 'none'
+                          ? text.scopeProducedNone
+                          : text.scopeProducedUnavailable
+                        : someGroup
+                          ? text.scopeProducedSelected(selectedFiles, producedFiles.length)
+                          : text.scopeProducedAll(producedFiles.length),
+                ),
+              ]),
+            ],
+          ),
+        )
         var groupRow = function (key, label, members) {
-          if (members.length === 0) return null
+          if (!producedAvailable || withDir || members.length === 0) return null
           return React.createElement(
             'label',
             {
@@ -585,8 +658,8 @@ window.__ModuleLoader__.load({
                 display: 'flex',
                 gap: '8px',
                 alignItems: 'flex-start',
-                padding: '4px 0',
-                cursor: !busy ? 'pointer' : 'not-allowed',
+                padding: '2px 0 2px 22px',
+                cursor: busy ? 'not-allowed' : 'pointer',
               },
             },
             [
@@ -602,7 +675,7 @@ window.__ModuleLoader__.load({
                 },
                 style: { marginTop: '2px' },
               }),
-              React.createElement('span', { key: 'copy', style: { display: 'block', fontSize: '13px', lineHeight: '20px', flex: 1 } }, [
+              React.createElement('span', { key: 'copy', style: { display: 'block', fontSize: '12px', lineHeight: '18px', flex: 1 } }, [
                 React.createElement('span', { key: 'label' }, label),
                 React.createElement(
                   'span',
@@ -613,28 +686,8 @@ window.__ModuleLoader__.load({
             ],
           )
         }
-        if (produced === null || produced === undefined) {
-          if (scopeLoading) {
-            rows.push(
-              React.createElement(
-                'div',
-                { key: 'produced-loading', style: { padding: '4px 0', fontSize: '11px', lineHeight: '16px', opacity: 0.7 } },
-                text.scopeLoading,
-              ),
-            )
-          }
-        } else if (produced.state !== 'listed') {
-          rows.push(
-            React.createElement(
-              'div',
-              { key: 'produced-empty', style: { padding: '4px 0', fontSize: '11px', lineHeight: '16px', opacity: 0.7 } },
-              produced.state === 'none' ? text.scopeProducedNone : text.scopeProducedUnavailable,
-            ),
-          )
-        } else {
-          rows.push(groupRow('process', text.scopeProcess, processFiles))
-          rows.push(groupRow('deliverable', text.scopeDeliverables, deliverableFiles))
-        }
+        rows.push(groupRow('process', text.scopeProcess, processFiles))
+        rows.push(groupRow('deliverable', text.scopeDeliverables, deliverableFiles))
 
         // 4. everything else, merged into one option: attachment objects,
         //    subagent sessions and scheduled tasks.
