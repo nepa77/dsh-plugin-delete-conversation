@@ -7,7 +7,7 @@ description: 当「删除会话」插件的菜单行不工作、消失或报错�
 
 Harness 的插件接口不承诺长期稳定，而本插件必须触碰一些 Harness 没有当作公开 API 的内部能力（会话持久化的磁盘布局、工作区存储域、会话停止路径）。因此它按"随时可以重新适配"来设计：宿主半边不导入任何 `@deepseek-ai/*` 包，所有能力都用 `ctx.get(名称)` 取用并做能力检测；也不声明 `@deepseek-ai/dsh-*` 的 peer 依赖，升级不会因为版本门被拒绝加载。
 
-**版本 0.1.9。** 本插件不与其他 bundle 共享代码，所以 Harness 升级只会影响 `compat/expected-surface.json` 里列出的那些接口面。
+**版本 0.2.0。** 本插件不与其他 bundle 共享代码，所以 Harness 升级只会影响 `compat/expected-surface.json` 里列出的那些接口面。
 
 ## 收到问题报告时的第一步
 
@@ -47,7 +47,10 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 | `workspaceRegistry.list()` → `Workspace.detachSession(id)` | 唯一会从 `sessionIds` 里移除会话的官方写入路径 | 消失时自动退化为直接写 `workspaces` 表（保留所有未修改字段） |
 | `workspaceRegistry.unarchiveSession` / `unpinSession` | 清理归档/置顶归属，走 registry 自己的串行写链 | 消失时退化为直接写域 global，并等 `pendingMutation` 结束 |
 | `ctx.get('sessions').get(id)`、`ctx.get('agents').get(id)?.status` | 判断会话是否存活、回合是否仍在运行 | 缺失时无法判断运行状态，应把缺失当成 `required`，不要盲删 |
-| `ctx.get('sessionPersistence').stat(id)` | 读 header（`cwd`）并在删除后复核；0.2.1 起快照多了一个 `formatStatus?: 'current' \| 'migration-required'`，只作信息用 | 可选。注意这个接口在任何版本都是只追加的：**没有删除方法**，日志由插件自己删 |
+| `ctx.get('sessionPersistence').stat(id)` | 读 header（`cwd`）并在删除后复核；0.2.1 起快照多了一个 `formatStatus?: 'current' \| 'migration-required'`，只作信息用。`sizeBytes` 用来在弹窗里显示日志大小 | 可选。注意这个接口在任何版本都是只追加的：**没有删除方法**，日志由插件自己删 |
+| `ctx.get('sessionPersistence').open(id, 'read')` → `read(offset, length)` | 读取会话事件，用来找"这个会话写过哪些文件"。`read` 返回 `{eventState, events}`，`offset` 是事件序号；每页 200 条，最多 2 万条。`tool/call` 事件的 `data.arguments` 是 JSON 字符串，`assistant/message` 的 `content` 里有 `file`/`image` 块（带 `attachment.name`） | 不可用或解析失败时，"产出文件"降级为"无法列出"，删除与其它范围不受影响。**不要**自己去解压 `session.v4.jsonl.zstd`：它是追加式多帧 zstd，单帧解压只会读到第一帧 |
+| `ctx.get('sessionPersistence').list()` | 列出所有会话快照（含 `header.cwd`），用来判断"这个工作目录是否还被别的会话使用" | 不可用时无法判断共享，因此工作目录选项一律按 blocked 处理（宁可不给勾） |
+| 工作目录删除的护栏 | 拒绝：文件系统根、用户主目录、`<dshHome>`、DSH 安装目录及其上级；其它会话的 cwd 等于或位于该目录内时禁止；删除前先 `rename` 到 `<dir>.dsh-deleting-<时间戳>`（原子预检，可回滚），删完会话数据后再递归删 | 护栏只依赖 `os.homedir()`、`process.execPath` 与 `state.dshHome`，不依赖 DSH 契约 |
 | 会话日志的磁盘布局 | `<dshHome>/sessions/<projectKey(cwd)>/<sessionId>/session.v*.jsonl[.zstd]` | 布局变化时改 `findSessionDirs()`；插件按 id 在候选根目录下扫描，不自己计算 projectKey。JSONL 后端的根来自一个必填 Config 字段且没有环境变量，因此候选根包括 `DSH_SESSIONS_DIR`、`DSH_SESSION_ROOT`、`ctx.config.sessionsRoot`、`<dshHome>/sessions`，以及 `dshHome` 下任何名为 `sessions` 的目录 |
 | `session_projcache` 域 | 域 `session_projcache` v7，`per-record` 布局，表 `sessions`，键是 SessionId | 域不可用时自动退化为直接删 `<dshHome>/storages/session_projcache/sessions/<id>.json`（派生数据） |
 | `ctx.get('webServer').register({kind,path,handler})` | `handler(request, response)`，Node 风格的 request 与带 `writeHead/setHeader/end` 的 response | 路由形状变化：浏览器半边会收到 404/405 并提示去看 doctor。也可以迁移到 `connection` 的 `POST api/<endpoint>` JSON-RPC；若愿意引入构建步骤，可以改用 `@Remote` + `ctx.remote` |
@@ -95,17 +98,33 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 | 归档现在可能删除会话的干净工作树（`v0.2.2-rc.1/archive-worktrees`） | 删除是"彻底删除"，工作树也应随之清理 | 归档/停止前置改为**对冷会话也执行**（best-effort），失败只记 warning；后续任何失败都会回滚闸门 |
 | 会话日志仍是 `session.v4.jsonl.zstd`；`workspace` 域仍 v2；`session_projcache` 仍 v7；`api-session/removed`、`webServer.register`、`sessionPersistence` 的"没有删除方法"都没变 | 宿主半边无需改动 | doctor 全绿 + 真实删除一次确认 |
 
+## 删除范围（0.2.0 新增）
+
+确认框里有三项：**会话数据**（必选）、**工作目录**、**产出文件**。
+
+| 概念 | 数据来源 | 关键约束 |
+|---|---|---|
+| 工作目录 | `sessionPersistence.stat(id).header.cwd` | 必须是绝对路径且存在；护栏见上表；被别的会话共用时禁止；删除前先改名（可回滚） |
+| 产出文件 | `sessionPersistence.open(id,'read')` 的事件流 | 只取"写文件类工具调用"的参数路径 + `file`/`image` 块的 `attachment.name` 对上工作目录里真实存在的文件；解析不出来就如实显示"无法列出"，不猜 |
+
+两条硬性行为：
+
+- **顺序**：先 `rename` 工作目录 → 删会话数据 → 再递归删改名的目录。改不动就直接中止（此时删了 0 个文件）；会话数据中途失败会把目录改回原名。
+- **不信任客户端**：浏览器只提交两个布尔值（`scope.workingDirectory` / `scope.producedFiles`），文件清单由宿主在删除时重新解析并逐项校验（存在、普通文件、位于工作目录内）。
+
 ## 改动点
 
 | 文件 | 位置 | 用途 |
 |---|---|---|
-| `src/index.js` | `deleteConversation()` | 删除步骤与顺序；归档前置 + 失败回滚闸门 |
+| `src/index.js` | `deleteConversation()` | 删除步骤与顺序；归档前置 + 失败回滚闸门；范围删除 |
+| `src/index.js` | `buildScopeReport()`、`workdirGuard()`、`measureDirectory()`、`findSessionsSharingCwd()` | 删除范围的可行性、护栏与预览数据 |
+| `src/index.js` | `readSessionEvents()`、`extractProducedFiles()`、`resolveProducedFiles()` | 从会话事件里找产出文件 |
 | `src/index.js` | `buildDoctorReport()` | 依赖面清单；**新增依赖面必须同时加进这里** |
 | `src/index.js` | `resolveSessionsRoots()`、`findSessionDirs()` | 日志根目录候选与定位 |
-| `src/index.js` | `registerRoutes()` | 两个 HTTP 路由与请求头守卫 |
+| `src/index.js` | `registerRoutes()` | 四个 HTTP 路由（doctor / delete / scope / client-status）与请求头守卫 |
 | `src/index.js` | `VERSION`、`ADAPTED_FOR` | 版本与适配基准 |
 | `src/client.js` | `activateDataPath()` | 0.2.2+ 的右键菜单动作、图标槽位、确认框注册 |
-| `src/client.js` | `makeConfirmDialog()`、`createSource()` | 确认框与它的弹窗状态源 |
+| `src/client.js` | `makeConfirmDialog()`、`blockedText()`、`formatBytes()`、`createSource()` | 确认框、范围复选框与它的状态源 |
 | `src/client.js` | `makeLegacyRow()`、`CSS` | 旧版回退行与降级样式 |
 | `src/client.js` | `CONTRIBUTION_ID`、`ACTION_ORDER`、`ICON_KEY`、`OVERLAY_ID`、`LEGACY_SLOT`、`labels()` | 位置、图标与文案 |
 | `compat/expected-surface.json` | `adaptedFor` 与各 `seams[]` | 契约记录，与代码同步更新 |

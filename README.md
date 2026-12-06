@@ -14,11 +14,19 @@ Harness 本身只提供归档：归档会把会话移出列表，但完整保留
 | 最后一项（本插件） | **红色垃圾桶图标 + 删除会话**（上方有一条分组分隔线） |
 
 - 这一项以 Harness 自己的**右键菜单动作**注册（`ctx.contextMenus` 的 `session` 目标，`danger: true`、`separatorBefore: true`，排在所有内置动作之后），图标通过 keyed Slot `contextMenu.icon` 渲染 `IconTrashOutlineRegular`，因此红字、红色悬停与分隔线都跟随主题。
-- **选中后先弹确认框**，写明会话标题与后果；确认才真正执行，取消不做任何改动。确认框使用 Harness 自带的 `Modal` + `Button` 渲染；如果某个版本的界面原语不可用，插件会用自带的同形弹窗，确认这一步永远存在。删除失败时确认框保留并显示原因。
+- **选中后先弹确认框**，写明会话标题与后果，并列出**删除范围**：会话数据（必选）、工作目录、产出文件。后两项默认不勾；工作目录会显示完整路径、条目数与总大小，被别的会话占用时直接禁止勾选并说明原因。确认才真正执行，取消不做任何改动。确认框使用 Harness 自带的 `Modal` + `Button` 渲染；如果某个版本的界面原语不可用，插件会用自带的同形弹窗，确认这一步永远存在。删除失败时确认框保留并显示原因。
 - 一个删除正在进行时，菜单项会显示「正在删除…」并暂时不可点，避免重复触发。
 - 在没有 `ctx.contextMenus` 的旧版 Harness 上，插件自动退回旧式组件行（同一行、同样的红色与图标，点两次确认），功能不丢失。
 
 ## 删除范围
+
+确认框里可以勾选三项，默认只删第一项：
+
+| 范围 | 默认 | 内容 |
+|---|---|---|
+| **会话数据**（必选） | 是 | 见下表：日志、投影缓存、工作区/归档/置顶归属 |
+| **工作目录** | 否 | 该会话记录的 cwd 整个目录（例如 `D:\dsh-workspace\helper`） |
+| **产出文件** | 否 | 会话记录里能确定的、它在工作目录里写出的文件；勾了工作目录时自动包含 |
 
 | 对象 | 位置 | 处理方式 |
 |---|---|---|
@@ -28,6 +36,8 @@ Harness 本身只提供归档：归档会把会话移出列表，但完整保留
 | 投影缓存 | `session_projcache` 域 → `<dshHome>/storages/session_projcache/sessions/<id>.json` | 通过存储域删除该记录 |
 | 工作区归属 | `workspace` 域的 `workspaces` 表 `sessionIds` | 优先调用 `Workspace.detachSession` |
 | 归档 / 置顶归属 | `workspace` 域 global | `unarchiveSession` + `unpinSession`，**刻意放在最后**，让停止闸门活过物理删除 |
+| 工作目录（可选） | 会话持久化头里的 `cwd` | 先把目录改名到 `<目录>.dsh-deleting-<时间戳>`，删完会话数据后再递归删除；改名失败就整体中止，会话数据一步都不删 |
+| 产出文件（可选） | 工作目录内、由会话日志中的写入调用或附件名指向的文件 | 逐个 `rm`，只删确实存在且位于工作目录内的文件 |
 
 **有意不删的内容**：
 
@@ -39,9 +49,11 @@ Harness 本身只提供归档：归档会把会话移出列表，但完整保留
 - **先检查再动手**：所有必需依赖面在写入任何东西之前检查一遍，缺任何一项就以明确的错误码中止，会话保持原样。
 - **先停再删**：归档/停止前置对每个会话都执行（这也是工作树清理的入口），仍在运行的会话会被轮询到运行状态结束；停不下来就绝不删。
 - **先删日志，再改列表**：日志删不掉时（例如 Windows 上文件被占用），工作区列表保持原样，不会留下"列表里还在、文件已经没了"的幽灵会话。
-- **失败即回滚**：前置写入的归档闸门在后续任何一步失败时都会被撤销，所以一次被拒绝的删除不会让会话从列表里消失。
+- **失败即回滚**：前置写入的归档闸门在后续任何一步失败时都会被撤销；勾了工作目录时，目录也会改回原名。
+- **工作目录的硬护栏**：拒绝文件系统根、用户主目录、DSH 数据目录与安装目录（以及它们的上级）；**只要还有别的会话用这个目录（或它的子目录），就禁止勾选**并在弹窗里列出那些会话。删除前先把目录改名——改名是原子的，改不动说明有文件被占用，正好当作预检。
+- **产出文件宁可少删**：只接受会话日志里带明确路径的写入调用，以及能按名字在工作目录里对上的附件；解析不出来时如实显示"无法列出"，不会去猜。
 - **删完通知**：成功后向 Harness 发出 `api-session/removed`，各消费方据此重建列表，被删除的会话不会残留在"未分组"里。
-- **网页打不到**：删除路由要求一个自定义请求头，跨站页面无法在不触发 CORS 预检的情况下设置它。这不是对本机其它进程的防护——那些进程本来就能直接读写会话文件。
+- **网页打不到**：删除、范围查询等路由都要求一个自定义请求头，跨站页面无法在不触发 CORS 预检的情况下设置它。这不是对本机其它进程的防护——那些进程本来就能直接读写会话文件。
 
 ## 安装
 
@@ -72,7 +84,7 @@ dsh plugin --profile desktop add /path/to/dsh-plugin-delete-conversation
 dsh plugin --profile desktop add /path/to/dsh-plugin-delete-conversation
 
 # 或者直接从 tarball 安装
-dsh plugin --profile desktop add /path/to/dsh-plugin-delete-conversation-0.1.5.tgz
+dsh plugin --profile desktop add /path/to/dsh-plugin-delete-conversation-<版本>.tgz
 ```
 
 安装完成后**重启 Harness**：宿主半边只在启动时加载。这个插件不需要 `npm install`，也没有构建步骤。
@@ -80,16 +92,24 @@ dsh plugin --profile desktop add /path/to/dsh-plugin-delete-conversation-0.1.5.t
 ## 使用
 
 1. 侧边栏 → 某个会话 → `…` → **删除会话**。
-2. 确认框里核对会话标题后点 **删除**（点 **取消** 或关闭确认框不做任何改动）。
-3. 该会话从列表消失；磁盘上的日志、投影缓存与工作区归属一并清除。
+2. 确认框里核对会话标题；需要的话勾上 **工作目录** 和/或 **产出文件**。
+3. 点 **删除**（点 **取消** 或关闭确认框不做任何改动）。
+4. 该会话从列表消失；勾选的范围会一并清除。
 
 也可以直接调用 HTTP 接口，便于脚本化：
 
 ```sh
-curl -X POST http://127.0.0.1:<端口>/dsh-plugin-delete-conversation/delete \
+# 只想看看这个会话的工作目录与产出文件（不会删任何东西）
+curl -X POST http://127.0.0.1:<端口>/dsh-plugin-delete-conversation/scope \
   -H 'content-type: application/json' \
   -H 'x-dsh-plugin-delete-conversation: 1' \
   -d '{"sessionId":"session-0123abcd-..."}'
+
+# 删除；scope 省略时只删会话数据
+curl -X POST http://127.0.0.1:<端口>/dsh-plugin-delete-conversation/delete \
+  -H 'content-type: application/json' \
+  -H 'x-dsh-plugin-delete-conversation: 1' \
+  -d '{"sessionId":"session-0123abcd-...","scope":{"workingDirectory":false,"producedFiles":true}}'
 ```
 
 端口以 Harness 界面的地址为准。成功时返回：

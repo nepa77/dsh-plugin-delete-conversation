@@ -67,6 +67,10 @@ function makeHost({ home, sessionsRoot, names = ['storageDomain', 'workspaceRegi
     events: [],
     live: false,
     running: false,
+    /** sessionId -> { cwd } for the scope tests. */
+    persistence: {},
+    /** sessionId -> SessionEvent[] returned by open(id,'read'). */
+    eventsById: {},
   }
 
   const workspacesTable = {
@@ -151,7 +155,21 @@ function makeHost({ home, sessionsRoot, names = ['storageDomain', 'workspaceRegi
     workspaceRegistry: registry,
     sessions: { get: (id) => (state.live && id === SESSION_ID ? { id } : undefined) },
     agents: { get: (id) => (id === SESSION_ID && state.running ? { status: 'running' } : undefined) },
-    sessionPersistence: { stat: async () => undefined },
+    sessionPersistence: {
+      stat: async (id) =>
+        state.persistence[id] === undefined
+          ? undefined
+          : { header: { id, cwd: state.persistence[id].cwd }, sizeBytes: 2048 },
+      list: async () =>
+        Object.entries(state.persistence).map(([id, value]) => ({ header: { id, cwd: value.cwd } })),
+      open: async (id) => {
+        const events = state.eventsById[id] ?? []
+        return {
+          read: async (offset, length) => ({ events: events.slice(offset, offset + length) }),
+          close: async () => {},
+        }
+      },
+    },
     webServer: { register: () => () => {} },
     skills: { register: () => () => {} },
   }
@@ -385,6 +403,96 @@ process.stdout.write('cache fallback: unlink the projection file when the domain
   )
   await rm(fixture.home, { recursive: true, force: true })
   ok('projection cache file removed on disk')
+}
+
+process.stdout.write('delete scope: produced files are listed from the log and deleted selectively\n')
+{
+  // A real cwd, outside the fake dshHome (a cwd inside it is refused by design).
+  const work = await mkdtemp(path.join(tmpdir(), 'dsh-delete-work-'))
+  const produced = path.join(work, 'report.xlsx')
+  const unrelated = path.join(work, 'keep.txt')
+  await writeFile(produced, 'x'.repeat(32))
+  await writeFile(unrelated, 'keep')
+
+  const fixture = await makeHome()
+  const { ctx, state } = makeHost(fixture)
+  state.persistence[SESSION_ID] = { cwd: work }
+  state.eventsById[SESSION_ID] = [
+    { type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: produced, content: '…' }) } },
+    { type: 'tool/call', data: { name: 'read', arguments: JSON.stringify({ file_path: unrelated }) } },
+    {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'file', attachment: { name: path.basename(produced) } }] } },
+    },
+  ]
+
+  const report = await plugin.buildScopeReport(ctx, fakeState(fixture), SESSION_ID)
+  assert.equal(report.cwd, work)
+  assert.equal(report.workdir.exists, true)
+  assert.equal(report.workdir.blocked, null)
+  assert.equal(report.producedFiles.state, 'listed', 'a write tool call and an attachment name both count')
+  assert.deepEqual(report.producedFiles.files.map((file) => path.basename(file.path)), ['report.xlsx'])
+
+  const result = await plugin.deleteConversation(ctx, fakeState(fixture), SESSION_ID, {
+    scope: { producedFiles: true },
+  })
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.removed.producedFiles.map((entry) => path.basename(entry)), ['report.xlsx'])
+  assert.equal(await exists(produced), false, 'the listed file is gone')
+  assert.equal(await exists(unrelated), true, 'an unlisted file is untouched')
+  assert.equal(await exists(work), true, 'the directory itself stays')
+  await rm(work, { recursive: true, force: true })
+  await rm(fixture.home, { recursive: true, force: true })
+  ok('scope lists produced files; producedFiles deletes only those')
+}
+
+process.stdout.write('delete scope: working directory removed; a shared directory is refused\n')
+{
+  const work = await mkdtemp(path.join(tmpdir(), 'dsh-delete-work-'))
+  await writeFile(path.join(work, 'a.txt'), 'a')
+  const fixture = await makeHome()
+  const { ctx, state } = makeHost(fixture)
+  state.persistence[SESSION_ID] = { cwd: work }
+  state.eventsById[SESSION_ID] = []
+
+  const result = await plugin.deleteConversation(ctx, fakeState(fixture), SESSION_ID, {
+    scope: { workingDirectory: true },
+  })
+  assert.equal(result.ok, true)
+  assert.equal(result.removed.workdir.deleted, true)
+  assert.equal(await exists(work), false, 'the working directory is gone')
+  await rm(fixture.home, { recursive: true, force: true })
+  ok('workingDirectory removed together with the session')
+
+  const shared = await mkdtemp(path.join(tmpdir(), 'dsh-delete-work-'))
+  await writeFile(path.join(shared, 'b.txt'), 'b')
+  const fixture2 = await makeHome()
+  const host2 = makeHost(fixture2)
+  host2.state.persistence[SESSION_ID] = { cwd: shared }
+  host2.state.persistence[OTHER_ID] = { cwd: shared }
+  const report = await plugin.buildScopeReport(host2.ctx, fakeState(fixture2), SESSION_ID)
+  assert.equal(report.workdir.blocked.code, 'shared', 'another session uses the same cwd')
+  await assert.rejects(
+    () =>
+      plugin.deleteConversation(host2.ctx, fakeState(fixture2), SESSION_ID, { scope: { workingDirectory: true } }),
+    (error) => error.code === 'workdir-refused',
+  )
+  assert.equal(await exists(shared), true, 'a shared directory survives')
+  assert.equal(await exists(fixture2.logDir), true, 'and the session log is untouched too')
+  await rm(shared, { recursive: true, force: true })
+  await rm(fixture2.home, { recursive: true, force: true })
+  ok('workdir-refused for a shared directory: nothing deleted')
+}
+
+process.stdout.write('delete scope: a filesystem root is refused\n')
+{
+  const fixture = await makeHome()
+  const { ctx, state } = makeHost(fixture)
+  state.persistence[SESSION_ID] = { cwd: path.parse(tmpdir()).root }
+  const report = await plugin.buildScopeReport(ctx, fakeState(fixture), SESSION_ID)
+  assert.equal(report.workdir.blocked.code, 'filesystem-root')
+  await rm(fixture.home, { recursive: true, force: true })
+  ok('filesystem root is refused')
 }
 
 process.stdout.write('doctor report\n')

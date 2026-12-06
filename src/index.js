@@ -51,7 +51,7 @@ const path = require('node:path')
 
 const PACKAGE_NAME = 'dsh-plugin-delete-conversation'
 const ROUTE_PREFIX = '/dsh-plugin-delete-conversation'
-const VERSION = '0.1.9'
+const VERSION = '0.2.0'
 const ADAPTED_FOR = 'DSH 0.2.2-rc.5 (desktop profile)'
 /**
  * A custom header cannot be set by a cross-origin page without a CORS preflight,
@@ -175,6 +175,333 @@ function whenService(ctx, name, whenReady) {
   }, 250)
   if (interval.unref) interval.unref()
   ctx.effect(() => () => clearInterval(interval))
+}
+
+/* ------------------------------------------------------------------ *
+ * Delete scope: working directory + files the Session produced
+ *
+ * A Session records its cwd in the persisted header, and its log records every
+ * tool call plus the file/image blocks it attached. Neither is a curated
+ * "artifacts" index: the working directory is commonly shared by several
+ * Sessions, and a file can be created by a script whose path only appears inside
+ * a shell command. So this section stays conservative: it offers the directory
+ * only when nothing else uses it, and lists produced files only when the log
+ * names them AND they resolve inside the cwd.
+ * ------------------------------------------------------------------ */
+
+/** Tool names whose calls create or modify files. */
+const FILE_WRITING_TOOL = /(write|edit|patch|create|save|present|export|convert|recalc|render|download)/i
+/** Argument keys that carry a file path in a tool call. */
+const PATH_ARGUMENT_KEYS = [
+  'file_path',
+  'filePath',
+  'path',
+  'target',
+  'output',
+  'output_path',
+  'outputPath',
+  'dest',
+  'destination',
+  'filename',
+  'fileName',
+]
+
+function normalizeForCompare(value) {
+  const resolved = path.resolve(value)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+/** True when `candidate` sits strictly inside `parent`. */
+function isInside(parent, candidate) {
+  const relative = path.relative(normalizeForCompare(parent), normalizeForCompare(candidate))
+  return relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative)
+}
+
+function samePath(left, right) {
+  return normalizeForCompare(left) === normalizeForCompare(right)
+}
+
+function parseJsonSafe(text) {
+  if (typeof text !== 'string' || text.length === 0) return undefined
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
+
+/** Collect path-looking argument values from a parsed tool call. */
+function collectArgumentPaths(value, collected, depth = 0) {
+  if (depth > 4 || value === null || typeof value !== 'object') return
+  if (Array.isArray(value)) {
+    for (const entry of value) collectArgumentPaths(entry, collected, depth + 1)
+    return
+  }
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === 'string' && PATH_ARGUMENT_KEYS.includes(key)) {
+      collected.push(entry)
+      continue
+    }
+    if (typeof entry === 'object' && entry !== null) collectArgumentPaths(entry, collected, depth + 1)
+  }
+}
+
+function absoluteFrom(value, cwd) {
+  if (typeof value !== 'string') return undefined
+  const cleaned = value.trim().replace(/^["'`]+|["'`]+$/g, '')
+  if (cleaned.length === 0 || cleaned.includes('\n') || cleaned.length > 4096) return undefined
+  if (!path.isAbsolute(cleaned)) return cwd === undefined ? undefined : path.resolve(cwd, cleaned)
+  return path.resolve(cleaned)
+}
+
+/**
+ * Read a Session's events through the shipped persistence seam. Paged, bounded,
+ * and never fatal: an unreadable log degrades the produced-file option instead of
+ * blocking the dialog.
+ */
+async function readSessionEvents(persistence, sessionId, limit = 20000) {
+  const open = safeGet(() => persistence?.open, undefined)
+  if (typeof open !== 'function') return { events: [], error: 'sessionPersistence.open is unavailable' }
+  let handle
+  try {
+    handle = await open.call(persistence, sessionId, 'read')
+  } catch (cause) {
+    return { events: [], error: cause instanceof Error ? cause.message : String(cause) }
+  }
+  const events = []
+  let error
+  try {
+    if (typeof handle?.read !== 'function') {
+      error = 'the SessionHandle has no read()'
+    } else {
+      let offset = 0
+      let expectedSeq
+      while (events.length < limit) {
+        const page = await handle.read(offset, 200)
+        const batch = Array.isArray(page?.events) ? page.events : []
+        if (batch.length === 0) break
+        // The log is contiguous from seq 0; a gap means the paging offset means
+        // something else, so stop instead of reporting a partial file list.
+        for (const event of batch) {
+          if (expectedSeq !== undefined && typeof event?.seq === 'number' && event.seq !== expectedSeq) {
+            error = 'non-contiguous events; the produced-file list may be incomplete'
+            break
+          }
+          if (typeof event?.seq === 'number') expectedSeq = event.seq + 1
+        }
+        if (error !== undefined) break
+        events.push(...batch)
+        offset += batch.length
+        if (batch.length < 200) break
+      }
+      if (events.length >= limit) error = `stopped after ${limit} events`
+    }
+  } catch (cause) {
+    error = cause instanceof Error ? cause.message : String(cause)
+  }
+  try {
+    if (typeof handle?.close === 'function') await handle.close()
+  } catch {
+    /* closing a read handle is best-effort */
+  }
+  return { events, error }
+}
+
+/** Best-effort list of files this Session wrote, resolved inside its cwd. */
+function extractProducedFiles(events, cwd) {
+  const collected = new Map()
+  const attachCandidates = []
+  for (const event of events) {
+    const data = event?.data
+    if (data === null || typeof data !== 'object') continue
+    if (event.type === 'tool/call') {
+      const name = data.name
+      if (typeof name !== 'string' || !FILE_WRITING_TOOL.test(name)) continue
+      const parsed = parseJsonSafe(data.arguments)
+      if (parsed === undefined) continue
+      const raw = []
+      collectArgumentPaths(parsed, raw)
+      for (const value of raw) {
+        const absolute = absoluteFrom(value, cwd)
+        if (absolute !== undefined) collected.set(normalizeForCompare(absolute), { path: absolute, source: `tool:${name}` })
+      }
+      continue
+    }
+    const blocks = data.message?.content
+    if (!Array.isArray(blocks)) continue
+    for (const block of blocks) {
+      if (block === null || typeof block !== 'object') continue
+      if (block.type !== 'file' && block.type !== 'image') continue
+      const name = block.attachment?.name
+      if (typeof name !== 'string' || name.length === 0 || cwd === undefined) continue
+      const absolute = path.resolve(cwd, name)
+      attachCandidates.push({ path: absolute, source: 'attachment' })
+    }
+  }
+  for (const candidate of attachCandidates) {
+    const key = normalizeForCompare(candidate.path)
+    if (!collected.has(key)) collected.set(key, candidate)
+  }
+  return [...collected.values()]
+}
+
+/** Existing regular files among the candidates, with sizes. */
+async function resolveProducedFiles(candidates, cwd, limit = 500) {
+  const files = []
+  const seen = new Set()
+  for (const candidate of candidates) {
+    if (files.length >= limit) break
+    if (cwd === undefined || !isInside(cwd, candidate.path)) continue
+    const key = normalizeForCompare(candidate.path)
+    if (seen.has(key)) continue
+    seen.add(key)
+    const info = await fs.stat(candidate.path).catch(() => undefined)
+    if (!info?.isFile()) continue
+    files.push({ path: candidate.path, bytes: info.size, source: candidate.source })
+  }
+  return files.sort((left, right) => left.path.localeCompare(right.path))
+}
+
+/** Refuse paths whose deletion would break DSH or the machine. */
+function workdirGuard(state, dir) {
+  const root = path.parse(dir).root
+  if (samePath(dir, root)) {
+    return { code: 'filesystem-root', message: `拒绝删除文件系统根目录 ${root}` }
+  }
+  const home = path.resolve(os.homedir())
+  const dshHome = path.resolve(state.dshHome)
+  if (samePath(dir, home) || isInside(dir, home)) {
+    return { code: 'home-directory', message: `拒绝删除用户主目录或它的上级（${home}）` }
+  }
+  if (samePath(dir, dshHome) || isInside(dir, dshHome)) {
+    return { code: 'dsh-home', message: `拒绝删除 DSH 数据目录或它的上级（${dshHome}）` }
+  }
+  if (isInside(dshHome, dir)) {
+    return { code: 'inside-dsh-home', message: `拒绝删除 DSH 数据目录里面的内容（${dshHome}）` }
+  }
+  const install = path.dirname(process.execPath)
+  if (samePath(dir, install) || isInside(dir, install)) {
+    return { code: 'install-directory', message: `拒绝删除 DSH 安装目录或它的上级（${install}）` }
+  }
+  return undefined
+}
+
+/** Bounded total size of a directory (top-level entries + bytes). */
+async function measureDirectory(dir, maxEntries = 5000) {
+  let entries = 0
+  let bytes = 0
+  let truncated = false
+  const stack = [dir]
+  while (stack.length > 0) {
+    const current = stack.pop()
+    let children
+    try {
+      children = await fs.readdir(current, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const child of children) {
+      entries += 1
+      if (entries > maxEntries) {
+        truncated = true
+        return { entries, bytes, truncated }
+      }
+      const childPath = path.join(current, child.name)
+      if (child.isDirectory()) {
+        stack.push(childPath)
+      } else if (child.isFile()) {
+        const info = await fs.stat(childPath).catch(() => undefined)
+        if (info) bytes += info.size
+      }
+    }
+  }
+  return { entries, bytes, truncated }
+}
+
+/** Sessions whose cwd is this directory or lies inside it. */
+async function findSessionsSharingCwd(ctx, sessionId, dir) {
+  const persistence = ctx.get('sessionPersistence')
+  if (typeof persistence?.list !== 'function') return []
+  const snapshots = await Promise.resolve()
+    .then(() => persistence.list())
+    .catch(() => [])
+  const sharing = []
+  for (const snapshot of snapshots ?? []) {
+    const id = snapshot?.header?.id
+    const otherCwd = snapshot?.header?.cwd
+    if (typeof id !== 'string' || id === sessionId || typeof otherCwd !== 'string') continue
+    if (samePath(otherCwd, dir) || isInside(dir, otherCwd)) {
+      sharing.push({ id, cwd: otherCwd })
+    }
+  }
+  return sharing
+}
+
+/**
+ * Everything the confirmation dialog needs before the user picks a scope:
+ * the Session's cwd, whether it is safe and unshared, and the produced files.
+ */
+async function buildScopeReport(ctx, state, sessionId) {
+  const persistence = ctx.get('sessionPersistence')
+  const snapshot = await Promise.resolve()
+    .then(() => (typeof persistence?.stat === 'function' ? persistence.stat(sessionId) : undefined))
+    .catch(() => undefined)
+  const settled = snapshot === undefined ? undefined : await Promise.resolve(snapshot).catch(() => undefined)
+  const cwdRaw = safeGet(() => settled?.header?.cwd, undefined)
+  const cwd = typeof cwdRaw === 'string' && cwdRaw.length > 0 ? path.resolve(cwdRaw) : undefined
+
+  const workdir = {
+    path: cwd ?? null,
+    exists: false,
+    entries: 0,
+    bytes: 0,
+    truncated: false,
+    otherSessions: [],
+    blocked: null,
+  }
+  let producedFiles = { state: 'unavailable', files: [], note: 'sessionPersistence.read is unavailable' }
+
+  if (cwd === undefined) {
+    workdir.blocked = { code: 'no-cwd', message: '该会话没有记录工作目录（可能是子智能体会话或旧格式）' }
+  } else {
+    const guard = workdirGuard(state, cwd)
+    if (guard) workdir.blocked = guard
+    const info = await fs.stat(cwd).catch(() => undefined)
+    if (guard === undefined && !info?.isDirectory()) {
+      workdir.blocked = { code: 'missing', message: '工作目录不存在，或不是一个目录' }
+    }
+    if (guard === undefined && info?.isDirectory()) {
+      workdir.exists = true
+      const measured = await measureDirectory(cwd)
+      workdir.entries = measured.entries
+      workdir.bytes = measured.bytes
+      workdir.truncated = measured.truncated
+      const sharing = await findSessionsSharingCwd(ctx, sessionId, cwd)
+      workdir.otherSessions = sharing
+      if (sharing.length > 0) {
+        workdir.blocked = {
+          code: 'shared',
+          message: `该目录还被另外 ${sharing.length} 个会话使用，删除会破坏它们的数据`,
+          otherSessions: sharing,
+        }
+      }
+      if (workdir.blocked === null) {
+        const produced = await readSessionEvents(persistence, sessionId)
+        if (produced.error !== undefined && produced.events.length === 0) {
+          producedFiles = { state: 'unavailable', files: [], note: produced.error }
+        } else {
+          const files = await resolveProducedFiles(extractProducedFiles(produced.events, cwd), cwd)
+          producedFiles =
+            files.length === 0
+              ? { state: 'none', files: [], note: '会话日志里没有可解析的写入路径，无法列出产出文件' }
+              : { state: 'listed', files, note: produced.error ?? '' }
+        }
+      }
+    }
+  }
+
+  const logBytes = safeGet(() => settled?.sizeBytes, undefined)
+  return { sessionId, cwd: cwd ?? null, logBytes, workdir, producedFiles }
 }
 
 /* ------------------------------------------------------------------ *
@@ -332,6 +659,8 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
     projectionCacheEntry: false,
     detachedFromWorkspaces: [],
     domainGlobalFields: [],
+    workdir: null,
+    producedFiles: [],
   }
 
   if (typeof sessionId !== 'string' || !SESSION_ID_PATTERN.test(sessionId)) {
@@ -350,6 +679,39 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
   const sessions = ctx.get('sessions')
   const agents = ctx.get('agents')
   const persistence = ctx.get('sessionPersistence')
+
+  // ---- scope preflight: validate and claim extra paths before deleting ----
+  // Runs before any destructive step, so a refused scope deletes nothing. When the
+  // working directory is requested it is first RENAMED aside: the rename fails on a
+  // locked file (a useful preflight) and it is undone if the session removal fails.
+  const wantsWorkdir = options?.scope?.workingDirectory === true
+  const wantsProduced = options?.scope?.producedFiles === true
+  let renamedWorkdir
+  let producedPlan = []
+  if (wantsWorkdir || wantsProduced) {
+    const report = await buildScopeReport(ctx, state, sessionId)
+    if (wantsWorkdir) {
+      if (report.workdir.blocked !== null) {
+        throw codedError('workdir-refused', `the working directory cannot be deleted: ${report.workdir.blocked.message}`)
+      }
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      const renamed = `${report.workdir.path}.dsh-deleting-${stamp}`
+      try {
+        await fs.rename(report.workdir.path, renamed)
+      } catch (cause) {
+        throw codedError(
+          'workdir-busy',
+          `could not move the working directory aside (${cause instanceof Error ? cause.message : String(cause)}); nothing was deleted`,
+        )
+      }
+      renamedWorkdir = { original: report.workdir.path, renamed }
+      removed.workdir = { path: report.workdir.path, deleted: false, renamedTo: renamed }
+    } else if (report.producedFiles.state === 'listed') {
+      producedPlan = report.producedFiles.files
+    } else {
+      warnings.push(`no produced files could be listed (${report.producedFiles.note ?? report.producedFiles.state})`)
+    }
+  }
 
   // ---- 0. stop live work, write the durable gate, let derived state clean up
   const live = safeGet(() => sessions?.get(sessionId), undefined) !== undefined || isRunning(agents, sessionId)
@@ -532,7 +894,27 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
     }
   }
 
-  // ---- 5. verify -------------------------------------------------------
+  // ---- 4b. the extra scope: working directory or produced files --------
+  if (renamedWorkdir !== undefined) {
+    try {
+      await fs.rm(renamedWorkdir.renamed, { recursive: true, force: true })
+      removed.workdir.deleted = true
+    } catch (cause) {
+      warnings.push(
+        `the working directory was moved to ${renamedWorkdir.renamed} but could not be removed: ${cause instanceof Error ? cause.message : String(cause)}`,
+      )
+    }
+  } else if (producedPlan.length > 0) {
+    for (const file of producedPlan) {
+      try {
+        await fs.rm(file.path, { force: true })
+        removed.producedFiles.push(file.path)
+      } catch (cause) {
+        warnings.push(`could not remove ${file.path}: ${cause instanceof Error ? cause.message : String(cause)}`)
+      }
+    }
+  }
+
   } catch (cause) {
     // Undo the best-effort gate so a failed deletion changes nothing observable.
     if (archivedGate) {
@@ -540,6 +922,12 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
       if (typeof unarchive === 'function') {
         await Promise.resolve(unarchive.call(registry, sessionId)).catch(() => {})
       }
+    }
+    // Put the working directory back under its own name.
+    if (renamedWorkdir !== undefined) {
+      await fs.rename(renamedWorkdir.renamed, renamedWorkdir.original).catch(() => {
+        warnings.push(`the working directory stays at ${renamedWorkdir.renamed}; rename it back manually`)
+      })
     }
     throw cause
   }
@@ -677,7 +1065,34 @@ function registerRoutes(ctx, state) {
                   throw codedError('forbidden', `missing ${REQUIRED_HEADER} header`)
                 }
                 const body = await readJsonBody(request)
-                return await deleteConversation(ctx, state, body && body.sessionId, { stopActivity: body?.stopActivity })
+                return await deleteConversation(ctx, state, body && body.sessionId, {
+                  stopActivity: body?.stopActivity,
+                  scope: body?.scope,
+                })
+              }),
+          }),
+        ),
+    )
+
+    guard(
+      'scope',
+      () =>
+        ctx.effect(() =>
+          webServer.register({
+            kind: 'exact',
+            path: `${ROUTE_PREFIX}/scope`,
+            handler: (request, response) =>
+              respond(response, async () => {
+                const header = safeGet(() => request.headers?.[REQUIRED_HEADER], undefined)
+                if (typeof header !== 'string' || header.length === 0) {
+                  throw codedError('forbidden', `missing ${REQUIRED_HEADER} header`)
+                }
+                const body = await readJsonBody(request)
+                const sessionId = body?.sessionId
+                if (typeof sessionId !== 'string' || !SESSION_ID_PATTERN.test(sessionId)) {
+                  throw codedError('bad-session-id', `refusing to inspect: "${String(sessionId)}" is not a well-formed session id`)
+                }
+                return { ok: true, ...(await buildScopeReport(ctx, state, sessionId)) }
               }),
           }),
         ),
@@ -721,7 +1136,7 @@ function registerRoutes(ctx, state) {
     )
 
     ctx.logger?.info?.(
-      `[${PACKAGE_NAME}] routes ready: GET ${ROUTE_PREFIX}/doctor, POST ${ROUTE_PREFIX}/delete, POST ${ROUTE_PREFIX}/client-status`,
+      `[${PACKAGE_NAME}] routes ready: GET ${ROUTE_PREFIX}/doctor, POST ${ROUTE_PREFIX}/delete, POST ${ROUTE_PREFIX}/scope, POST ${ROUTE_PREFIX}/client-status`,
     )
   })
 }
@@ -819,5 +1234,6 @@ exports.name = PACKAGE_NAME
 exports.apply = apply
 /** Exported for the adaptation workflow: call these from a host-side test or REPL. */
 exports.deleteConversation = deleteConversation
+exports.buildScopeReport = buildScopeReport
 exports.buildDoctorReport = buildDoctorReport
 exports.registerAdaptationSkill = registerAdaptationSkill

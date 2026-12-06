@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '0.1.9'
+    var VERSION = '0.2.0'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -227,6 +227,33 @@ window.__ModuleLoader__.load({
           restartHint: '该会话仍在 DSH 内存中，重启 DSH 后从列表消失',
           busyMenu: '正在删除…',
           dialogFailed: '确认框渲染失败',
+          scopeTitle: '删除范围',
+          scopeSession: '会话数据（必选）',
+          scopeSessionDetail: '事件日志、投影缓存、列表归属',
+          scopeWorkdir: '工作目录',
+          scopeProduced: '产出文件',
+          scopeIncluded: '已包含在工作目录里',
+          scopeLoading: '正在读取会话信息…',
+          scopeEntries: function (count) {
+            return count + ' 项'
+          },
+          scopeMore: function (count) {
+            return '…还有 ' + count + ' 个'
+          },
+          scopeProducedCount: function (count) {
+            return count + ' 个文件'
+          },
+          scopeProducedNone: '会话记录里没有可解析的写入路径',
+          scopeProducedUnavailable: '无法读取会话记录',
+          scopeError: '读取删除范围失败：',
+          blockedNoCwd: '该会话没有记录工作目录',
+          blockedMissing: '工作目录不存在或已被删除',
+          blockedRoot: '拒绝删除文件系统根目录',
+          blockedHome: '拒绝删除用户主目录',
+          blockedDshHome: '拒绝删除 DSH 数据目录',
+          blockedInstall: '拒绝删除 DSH 安装目录',
+          blockedShared: '该目录还被其它会话使用，删除会破坏它们',
+          deletedWithDir: '已删除会话与工作目录',
           armed: '再次点击确认删除',
           idle: '删除会话',
         }
@@ -246,6 +273,33 @@ window.__ModuleLoader__.load({
         restartHint: 'Still held in DSH memory; restart DSH to drop it from the list',
         busyMenu: 'Deleting…',
         dialogFailed: 'The confirmation dialog failed to render',
+        scopeTitle: 'Delete scope',
+        scopeSession: 'Session data (required)',
+        scopeSessionDetail: 'event log, projection cache, list membership',
+        scopeWorkdir: 'Working directory',
+        scopeProduced: 'Produced files',
+        scopeIncluded: 'Included in the working directory',
+        scopeLoading: 'Reading session info…',
+        scopeEntries: function (count) {
+          return count + ' entries'
+        },
+        scopeMore: function (count) {
+          return '…and ' + count + ' more'
+        },
+        scopeProducedCount: function (count) {
+          return count + ' file(s)'
+        },
+        scopeProducedNone: 'The session log names no writable file paths',
+        scopeProducedUnavailable: 'The session log could not be read',
+        scopeError: 'Could not read the delete scope: ',
+        blockedNoCwd: 'This session records no working directory',
+        blockedMissing: 'The working directory does not exist',
+        blockedRoot: 'Refusing to delete a filesystem root',
+        blockedHome: 'Refusing to delete the user home directory',
+        blockedDshHome: 'Refusing to delete the DSH data directory',
+        blockedInstall: 'Refusing to delete the DSH installation directory',
+        blockedShared: 'Other sessions use this directory; deleting it would destroy their data',
+        deletedWithDir: 'Session and working directory deleted',
         armed: 'Click again to confirm',
         idle: 'Delete session',
       }
@@ -300,6 +354,32 @@ window.__ModuleLoader__.load({
      * confirmation dialog (shell.overlay)
      * ---------------------------------------------------------------- */
 
+    function formatBytes(bytes) {
+      if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return ''
+      if (bytes < 1024) return bytes + ' B'
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB'
+      if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB'
+      return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB'
+    }
+
+    /** Localized text for a host-side workdir refusal code. */
+    function blockedText(text, report) {
+      const blocked = report && report.workdir ? report.workdir.blocked : null
+      if (blocked === null || blocked === undefined) return ''
+      const code = blocked.code
+      if (code === 'no-cwd') return text.blockedNoCwd
+      if (code === 'missing') return text.blockedMissing
+      if (code === 'filesystem-root') return text.blockedRoot
+      if (code === 'home-directory') return text.blockedHome
+      if (code === 'dsh-home' || code === 'inside-dsh-home') return text.blockedDshHome
+      if (code === 'install-directory') return text.blockedInstall
+      if (code === 'shared') {
+        const others = Array.isArray(blocked.otherSessions) ? blocked.otherSessions : []
+        return text.blockedShared + (others.length > 0 ? ' (' + others.map((entry) => entry.id).join(', ') + ')' : '')
+      }
+      return blocked.message || ''
+    }
+
     function makeConfirmDialog(ctx, sources) {
       return function DeleteConversationDialog(props) {
         // Subscribe to this plugin's own sources with React's canonical hook instead
@@ -312,13 +392,197 @@ window.__ModuleLoader__.load({
         var request = useSource(sources.pending)
         var phase = useSource(sources.status)
         var note = useSource(sources.message)
+        var scope = useSource(sources.scope)
+        var scopeLoading = useSource(sources.scopeLoading)
+        var scopeError = useSource(sources.scopeError)
+        var choice = useSource(sources.choice)
         if (request === null) return null
+
         var text = labels(ctx)
         var busy = phase === 'busy'
+        var workdir = scope !== null && typeof scope === 'object' ? scope.workdir : null
+        var blocked = workdir !== null && workdir !== undefined ? workdir.blocked : null
+        var canWorkdir = workdir !== null && workdir !== undefined && workdir.exists === true && blocked === null
+        var produced = scope !== null && typeof scope === 'object' ? scope.producedFiles : null
+        var canProduced = produced !== null && produced !== undefined && produced.state === 'listed'
+        var withDir = canWorkdir && choice.workingDirectory === true
+        var withFiles = canProduced && !withDir && choice.producedFiles === true
+        var set = function (patch) {
+          props.setChoice(Object.assign({ workingDirectory: false, producedFiles: false }, choice, patch))
+        }
+
+        var rows = []
+        // 1. session data — always included
+        rows.push(
+          React.createElement(
+            'label',
+            { key: 'session-data', style: { display: 'flex', gap: '8px', alignItems: 'flex-start', padding: '4px 0' } },
+            [
+              React.createElement('input', {
+                key: 'box',
+                type: 'checkbox',
+                checked: true,
+                disabled: true,
+                readOnly: true,
+                style: { marginTop: '2px' },
+              }),
+              React.createElement('span', { key: 'copy', style: { display: 'block', fontSize: '13px', lineHeight: '20px' } }, [
+                React.createElement('span', { key: 'label' }, text.scopeSession),
+                React.createElement(
+                  'span',
+                  { key: 'detail', style: { display: 'block', fontSize: '11px', lineHeight: '16px', opacity: 0.75 } },
+                  text.scopeSessionDetail +
+                    (scope !== null && typeof scope === 'object' && typeof scope.logBytes === 'number'
+                      ? ' · ' + formatBytes(scope.logBytes)
+                      : ''),
+                ),
+              ]),
+            ],
+          ),
+        )
+        // 2. working directory
+        rows.push(
+          React.createElement(
+            'label',
+            {
+              key: 'workdir',
+              style: {
+                display: 'flex',
+                gap: '8px',
+                alignItems: 'flex-start',
+                padding: '4px 0',
+                cursor: canWorkdir && !busy ? 'pointer' : 'not-allowed',
+                opacity: canWorkdir ? 1 : 0.6,
+              },
+            },
+            [
+              React.createElement('input', {
+                key: 'box',
+                type: 'checkbox',
+                checked: withDir,
+                disabled: !canWorkdir || busy,
+                onChange: function () {
+                  set({ workingDirectory: !withDir })
+                },
+                style: { marginTop: '2px' },
+              }),
+              React.createElement('span', { key: 'copy', style: { display: 'block', fontSize: '13px', lineHeight: '20px', flex: 1 } }, [
+                React.createElement('span', { key: 'label' }, text.scopeWorkdir),
+                React.createElement(
+                  'span',
+                  { key: 'detail', style: { display: 'block', fontSize: '11px', lineHeight: '16px', opacity: 0.75, wordBreak: 'break-all' } },
+                  workdir !== null && workdir !== undefined && typeof workdir.path === 'string'
+                    ? workdir.path +
+                      (workdir.exists
+                        ? ' · ' + text.scopeEntries(workdir.entries) + (typeof workdir.bytes === 'number' ? ' · ' + formatBytes(workdir.bytes) : '')
+                        : '')
+                    : scopeLoading
+                      ? text.scopeLoading
+                      : '',
+                ),
+                blocked !== null && blocked !== undefined
+                  ? React.createElement(
+                      'span',
+                      { key: 'blocked', style: { display: 'block', fontSize: '11px', lineHeight: '16px', color: 'var(--dsw-alias-state-error-primary, #e5534b)' } },
+                      blockedText(text, scope),
+                    )
+                  : null,
+              ]),
+            ],
+          ),
+        )
+        // 3. produced files
+        var fileDetails = []
+        if (produced !== null && produced !== undefined && produced.state === 'listed') {
+          var files = Array.isArray(produced.files) ? produced.files : []
+          var shown = files.slice(0, 8)
+          for (var index = 0; index < shown.length; index += 1) {
+            var file = shown[index]
+            fileDetails.push(
+              React.createElement(
+                'span',
+                { key: 'f' + index, style: { display: 'block', fontSize: '11px', lineHeight: '16px', opacity: 0.75, wordBreak: 'break-all' } },
+                '· ' + file.path + (typeof file.bytes === 'number' ? ' (' + formatBytes(file.bytes) + ')' : ''),
+              ),
+            )
+          }
+          if (files.length > shown.length) {
+            fileDetails.push(
+              React.createElement('span', { key: 'more', style: { display: 'block', fontSize: '11px', lineHeight: '16px', opacity: 0.6 } }, text.scopeMore(files.length - shown.length)),
+            )
+          }
+        }
+        rows.push(
+          React.createElement(
+            'label',
+            {
+              key: 'produced',
+              style: {
+                display: 'flex',
+                gap: '8px',
+                alignItems: 'flex-start',
+                padding: '4px 0',
+                cursor: canProduced && !withDir && !busy ? 'pointer' : 'not-allowed',
+                opacity: canProduced ? 1 : 0.6,
+              },
+            },
+            [
+              React.createElement('input', {
+                key: 'box',
+                type: 'checkbox',
+                checked: withFiles,
+                disabled: !canProduced || withDir || busy,
+                onChange: function () {
+                  set({ producedFiles: !withFiles })
+                },
+                style: { marginTop: '2px' },
+              }),
+              React.createElement('span', { key: 'copy', style: { display: 'block', fontSize: '13px', lineHeight: '20px', flex: 1 } }, [
+                React.createElement('span', { key: 'label' }, text.scopeProduced),
+                React.createElement(
+                  'span',
+                  { key: 'detail', style: { display: 'block', fontSize: '11px', lineHeight: '16px', opacity: 0.75 } },
+                  withDir
+                    ? text.scopeIncluded
+                    : produced === null || produced === undefined
+                      ? scopeLoading
+                        ? text.scopeLoading
+                        : ''
+                      : produced.state === 'listed'
+                        ? text.scopeProducedCount(produced.files.length)
+                        : produced.state === 'none'
+                          ? text.scopeProducedNone
+                          : text.scopeProducedUnavailable,
+                ),
+              ]),
+              fileDetails.length > 0 ? React.createElement('span', { key: 'files', style: { display: 'block' } }, fileDetails) : null,
+            ],
+          ),
+        )
+
+        var scopeSection = React.createElement(
+          'div',
+          { key: 'scope', style: { marginTop: '10px' } },
+          [
+            React.createElement(
+              'div',
+              { key: 'title', style: { fontSize: '12px', lineHeight: '18px', fontWeight: 600, opacity: 0.8, marginBottom: '2px' } },
+              text.scopeTitle,
+            ),
+            React.createElement('div', { key: 'rows' }, rows),
+            scopeError
+              ? React.createElement(
+                  'div',
+                  { key: 'scope-error', role: 'alert', style: { marginTop: '4px', fontSize: '11px', color: 'var(--dsw-alias-state-error-primary, #e5534b)' } },
+                  text.scopeError + scopeError,
+                )
+              : null,
+          ],
+        )
 
         if (Modal !== null && Button !== null) {
-          var body = []
-          if (busy) body.push(React.createElement('div', { key: 'status', role: 'status' }, text.busy))
+          var body = [scopeSection]
+          if (busy) body.push(React.createElement('div', { key: 'status', role: 'status', style: { marginTop: '8px' } }, text.busy))
           if (note) {
             body.push(
               React.createElement(
@@ -340,30 +604,27 @@ window.__ModuleLoader__.load({
               closeLabel: text.close,
               title: text.confirmTitle,
               description: text.confirmDescription(request.displayTitle),
-              footer: React.createElement(
-                'div',
-                { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end' } },
-                [
-                  React.createElement(
-                    Button,
-                    { key: 'cancel', variant: 'outline', disabled: busy, onClick: props.cancel },
-                    text.cancel,
-                  ),
-                  React.createElement(
-                    Button,
-                    { key: 'confirm', variant: 'outline', disabled: busy, onClick: props.confirm },
-                    text.confirm,
-                  ),
-                ],
-              ),
+              footer: React.createElement('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end' } }, [
+                React.createElement(
+                  Button,
+                  { key: 'cancel', variant: 'outline', disabled: busy, onClick: props.cancel },
+                  text.cancel,
+                ),
+                React.createElement(
+                  Button,
+                  { key: 'confirm', variant: 'outline', disabled: busy, onClick: props.confirm },
+                  text.confirm,
+                ),
+              ]),
             },
-            body.length === 0 ? null : body,
+            body,
           )
         }
 
         // Self-rendered fallback: the confirmation still exists, without primitives.
         var children = [React.createElement('h2', { key: 'title' }, text.confirmTitle)]
         children.push(React.createElement('p', { key: 'body' }, text.confirmDescription(request.displayTitle)))
+        children.push(scopeSection)
         if (busy) children.push(React.createElement('p', { key: 'status', role: 'status' }, text.busy))
         if (note) {
           children.push(
@@ -371,28 +632,24 @@ window.__ModuleLoader__.load({
           )
         }
         children.push(
-          React.createElement(
-            'div',
-            { key: 'actions', className: 'dsh-delete-conversation-actions' },
-            [
-              React.createElement(
-                'button',
-                { key: 'cancel', type: 'button', disabled: busy, onClick: props.cancel },
-                text.cancel,
-              ),
-              React.createElement(
-                'button',
-                {
-                  key: 'confirm',
-                  type: 'button',
-                  className: 'dsh-delete-conversation-danger',
-                  disabled: busy,
-                  onClick: props.confirm,
-                },
-                text.confirm,
-              ),
-            ],
-          ),
+          React.createElement('div', { key: 'actions', className: 'dsh-delete-conversation-actions' }, [
+            React.createElement(
+              'button',
+              { key: 'cancel', type: 'button', disabled: busy, onClick: props.cancel },
+              text.cancel,
+            ),
+            React.createElement(
+              'button',
+              {
+                key: 'confirm',
+                type: 'button',
+                className: 'dsh-delete-conversation-danger',
+                disabled: busy,
+                onClick: props.confirm,
+              },
+              text.confirm,
+            ),
+          ]),
         )
         return React.createElement(
           'div',
@@ -589,7 +846,19 @@ window.__ModuleLoader__.load({
       var pending = createSource(null)
       var status = createSource('idle')
       var message = createSource('')
-      var sources = { pending: pending, status: status, message: message }
+      var scope = createSource(null)
+      var scopeLoading = createSource(false)
+      var scopeError = createSource('')
+      var choice = createSource({ workingDirectory: false, producedFiles: false })
+      var sources = {
+        pending: pending,
+        status: status,
+        message: message,
+        scope: scope,
+        scopeLoading: scopeLoading,
+        scopeError: scopeError,
+        choice: choice,
+      }
       var dataActive = { value: false }
       var dialogReady = { value: false }
       var iconReady = { value: false }
@@ -629,16 +898,42 @@ window.__ModuleLoader__.load({
         }
       }
 
-      var runDelete = function (request) {
+      /** Ask the Host what this session's working directory and produced files are. */
+      var loadScope = function (sessionId) {
+        scope.set(null)
+        scopeError.set('')
+        scopeLoading.set(true)
+        postJson('/scope', { sessionId: sessionId }).then(function (result) {
+          var current = pending.getSnapshot()
+          if (current === null || current.sessionId !== sessionId) return
+          scopeLoading.set(false)
+          if (result.payload && result.payload.ok) {
+            scope.set(result.payload)
+          } else {
+            scopeError.set(failureReason(result))
+          }
+        })
+      }
+
+      var runDelete = function (request, selected) {
         if (request === null) return
         var text = labels(ctx)
         status.set('busy')
         message.set('')
-        postDelete(request.sessionId).then(function (result) {
+        postJson('/delete', {
+          sessionId: request.sessionId,
+          scope: {
+            workingDirectory: Boolean(selected && selected.workingDirectory),
+            producedFiles: Boolean(selected && selected.producedFiles),
+          },
+        }).then(function (result) {
           if (result.payload && result.payload.ok) {
             settle()
-            var stillInMemory = Boolean(result.payload.removed && result.payload.removed.stillInMemory)
-            notify(stillInMemory ? text.restartHint : text.deleted, !stillInMemory)
+            var removed = result.payload.removed || {}
+            var stillInMemory = Boolean(removed.stillInMemory)
+            var workdirDeleted = Boolean(removed.workdir && removed.workdir.deleted)
+            var line = stillInMemory ? text.restartHint : workdirDeleted ? text.deletedWithDir : text.deleted
+            notify(line, !stillInMemory)
             return
           }
           status.set('error')
@@ -648,7 +943,7 @@ window.__ModuleLoader__.load({
 
       var confirm = function () {
         if (status.getSnapshot() === 'busy') return
-        runDelete(pending.getSnapshot())
+        runDelete(pending.getSnapshot(), choice.getSnapshot())
       }
 
       var cancel = function () {
@@ -664,17 +959,20 @@ window.__ModuleLoader__.load({
         if (dialogReady.value) {
           status.set('idle')
           message.set('')
+          choice.set({ workingDirectory: false, producedFiles: false })
           pending.set(request)
+          loadScope(sessionId)
           return
         }
         // No overlay slot in this build: keep a confirmation, via the platform dialog.
         if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
           var text = labels(ctx)
           if (!window.confirm(text.confirmTitle + '\n\n' + text.confirmDescription(request.displayTitle))) return
-          runDelete(request)
+          runDelete(request, { workingDirectory: false, producedFiles: false })
           return
         }
         pending.set(request)
+        loadScope(sessionId)
       }
 
       /** 0.2.2+: one data action for the `session` target family. */
@@ -735,10 +1033,13 @@ window.__ModuleLoader__.load({
               order: 500,
               inject: function () {
                 // The dialog subscribes to these sources itself, so it needs no
-                // `hooks` face: only the two plain callbacks.
+                // `hooks` face: plain callbacks plus the scope choice setter.
                 return {
                   confirm: confirm,
                   cancel: cancel,
+                  setChoice: function (next) {
+                    choice.set(next)
+                  },
                 }
               },
             },

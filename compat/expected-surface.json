@@ -1,6 +1,6 @@
 {
   "plugin": "dsh-plugin-delete-conversation",
-  "pluginVersion": "0.1.9",
+  "pluginVersion": "0.2.0",
   "adaptedFor": {
     "capturedAt": "2026-12-06",
     "dshBuild": "DSH desktop nightly (profile 'desktop'), captured from the live inspector surface of the running Host and Client plus the installed upgrade guide",
@@ -109,9 +109,18 @@
       "where": "host",
       "access": "ctx.get('sessionPersistence').stat(sessionId)",
       "expected": "{header:{id,cwd?,createdAt,version,isSeeded,...}, formatStatus?: 'current' | 'migration-required', revision, eventCount?, sizeBytes?} | undefined. IMPORTANT: the seam is append-only — create/open/flush/stat/list only, NO delete in any shipped version (still true in 0.2.1-rc.2), so the plugin removes the log directory itself.",
-      "code": "src/index.js: post-delete verification in deleteConversation()",
-      "failureMode": "optional — used for verification only. `formatStatus` is informational: a session pending migration is deleted the same way.",
+      "code": "src/index.js: post-delete verification in deleteConversation(); header.cwd supplies the delete-scope working directory",
+      "failureMode": "optional — used for verification and for the delete scope. `formatStatus` is informational: a session pending migration is deleted the same way. Without stat there is no cwd, so the working-directory option is refused with `no-cwd`.",
       "observed": "present; no delete API (confirmed in packages/session/session-persistence + session-persistence-jsonl); formatStatus added in 0.2.1-rc.2"
+    },
+    {
+      "id": "sessionPersistence.open + list",
+      "where": "host",
+      "access": "ctx.get('sessionPersistence').open(sessionId, 'read') → handle.read(offset, length); ctx.get('sessionPersistence').list()",
+      "expected": "read() returns {eventState, events} where offset is an event index; `tool/call` events carry {name, arguments: JSON string}; `assistant/message` content blocks include {type:'file'|'image', attachment:{attachmentId,name,bytes}}. list() returns snapshots whose header.cwd identifies the session's working directory. Reading never takes write ownership, so it works while the session is live.",
+      "code": "src/index.js: readSessionEvents(), extractProducedFiles(), findSessionsSharingCwd(), buildScopeReport()",
+      "failureMode": "optional — when open/list are unusable the delete-scope report degrades: produced files show 'unavailable', and a shared working directory cannot be ruled out (so the directory option stays refused). Neither blocks deleting session data.",
+      "observed": "present; used instead of decoding session.v4.jsonl.zstd, which is append-only MULTI-FRAME zstd (a single-shot decompress reads only the first frame — a trap that produced a wrong 'no such file in the log' conclusion once)"
     },
     {
       "id": "layout:session-log",
@@ -247,6 +256,24 @@
       "code": "src/client.js: report(); src/index.js: the client-status route, state.clientStatus, buildDoctorReport()",
       "failureMode": "diagnostic only — a failed POST changes nothing about the delete flow",
       "observed": "added in 0.1.8 after an audit found the confirmation dialog could silently fail to register while doctor still reported the plugin healthy"
+    },
+    {
+      "id": "bridge:scope-route",
+      "where": "both",
+      "access": "POST <prefix>/scope with the custom header and {sessionId} → {ok, sessionId, cwd, logBytes, workdir:{path,exists,entries,bytes,truncated,otherSessions,blocked}, producedFiles:{state:'listed'|'none'|'unavailable', files:[{path,bytes,source}], note}}",
+      "expected": "read-only preview used by the confirmation dialog; it deletes nothing. `blocked` carries a code (filesystem-root | home-directory | dsh-home | inside-dsh-home | install-directory | missing | no-cwd | shared) that the client localizes.",
+      "code": "src/index.js: buildScopeReport() + the scope route; src/client.js: loadScope(), blockedText()",
+      "failureMode": "the dialog shows a scope error and keeps offering the session-data-only delete",
+      "observed": "added in 0.2.0"
+    },
+    {
+      "id": "fs:workdir-delete",
+      "where": "host",
+      "access": "node:fs/promises rename() then rm({recursive:true}) — deliberately NOT the storage domain",
+      "expected": "The working directory is never touched by the workspace domain. Guards refuse the filesystem root, the user home, dshHome (and inside it), the DSH install directory or any ancestor of those, and any directory that another session's cwd equals or sits inside. The directory is renamed to `<dir>.dsh-deleting-<timestamp>` BEFORE session data is removed (atomic, fails on a locked file = useful preflight) and renamed back if the session removal throws; the recursive delete runs only after the session data is gone. Produced files are re-resolved on the host and each must be an existing regular file inside the cwd.",
+      "code": "src/index.js: workdirGuard(), the scope preflight and step 4b of deleteConversation()",
+      "failureMode": "a rename failure aborts with `workdir-busy` before anything is deleted; a recursive-delete failure after the session is gone leaves the renamed directory and reports its path in `warnings`",
+      "observed": "added in 0.2.0; covered by tests (root refused, shared refused, produced files selective, workdir removed)"
     },
     {
       "id": "package:dsh-manifest",
