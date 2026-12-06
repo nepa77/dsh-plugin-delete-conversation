@@ -51,7 +51,7 @@ const path = require('node:path')
 
 const PACKAGE_NAME = 'dsh-plugin-delete-conversation'
 const ROUTE_PREFIX = '/dsh-plugin-delete-conversation'
-const VERSION = '0.2.5'
+const VERSION = '0.2.6'
 const ADAPTED_FOR = 'DSH 0.2.2-rc.5 (desktop profile)'
 /**
  * A custom header cannot be set by a cross-origin page without a CORS preflight,
@@ -518,21 +518,94 @@ async function scanOtherSessionLogs(ctx, state, excludedSessionIds, needles) {
   return result
 }
 
+/**
+ * Absolute paths a Session's own tool calls name. Only structured `tool/call`
+ * arguments count — a path merely mentioned in a shell command, a report, or a
+ * search result does NOT mean the other Session depends on that file.
+ */
+function structuredReferences(text, cwd) {
+  const found = new Set()
+  for (const line of text.split('\n')) {
+    if (line.length === 0 || !line.includes('"tool/call"')) continue
+    let event
+    try {
+      event = JSON.parse(line)
+    } catch {
+      continue
+    }
+    const rawArguments = event?.data?.arguments
+    if (typeof rawArguments !== 'string') continue
+    const parsed = parseJsonSafe(rawArguments)
+    if (parsed === undefined) continue
+    const values = []
+    collectArgumentPaths(parsed, values)
+    for (const value of values) {
+      const absolute = absoluteFrom(value, cwd)
+      if (absolute !== undefined) found.add(normalizeForCompare(absolute))
+    }
+  }
+  return found
+}
+
+/** Every structured file reference held by the *other* stored Sessions. */
+async function scanOtherSessionStructuredPaths(ctx, state, excludedSessionIds) {
+  const paths = new Set()
+  let unreadable = 0
+  let scanned = 0
+  const persistence = ctx.get('sessionPersistence')
+  const snapshots = await Promise.resolve()
+    .then(() => (typeof persistence?.list === 'function' ? persistence.list() : []))
+    .catch(() => [])
+  for (const snapshot of snapshots ?? []) {
+    const header = snapshot?.header
+    const id = header?.id
+    if (typeof id !== 'string' || excludedSessionIds.has(id)) continue
+    const cwd = typeof header?.cwd === 'string' ? header.cwd : undefined
+    const dirs = await findSessionDirs(state, id)
+    if (dirs.length === 0) continue
+    let text = ''
+    let failed = false
+    for (const dir of dirs) {
+      const part = await readSessionLogText(dir)
+      if (part === null) {
+        failed = true
+        continue
+      }
+      text += part
+    }
+    if (failed) {
+      unreadable += 1
+      continue
+    }
+    scanned += 1
+    for (const path of structuredReferences(text, cwd)) paths.add(path)
+  }
+  return { paths, unreadable, scanned }
+}
+
 /** Kept files among `files` that no other Session references. */
 async function filterSharedProducedFiles(ctx, state, excludedSessionIds, files) {
-  const scan = await scanOtherSessionLogs(ctx, state, excludedSessionIds, files.map((file) => file.path))
+  const scan = await scanOtherSessionStructuredPaths(ctx, state, excludedSessionIds)
   if (scan.unreadable > 0) {
     return { kept: [], skipped: files.map((file) => file.path), unreadable: scan.unreadable }
   }
-  const keep = files.filter((file) => !scan.found.has(file.path))
-  const skipped = files.filter((file) => scan.found.has(file.path)).map((file) => file.path)
+  const keep = files.filter((file) => !scan.paths.has(normalizeForCompare(file.path)))
+  const skipped = files
+    .filter((file) => scan.paths.has(normalizeForCompare(file.path)))
+    .map((file) => file.path)
   return { kept: keep, skipped, unreadable: 0 }
 }
 
-/** Number of other Sessions whose log references a path inside `dir`. */
+/** How many structured references other Sessions hold inside `dir`. */
 async function dirReferencedByOthers(ctx, state, excludedSessionIds, dir) {
-  const needle = dir.endsWith(path.sep) ? dir : dir + path.sep
-  return await scanOtherSessionLogs(ctx, state, excludedSessionIds, [needle])
+  const scan = await scanOtherSessionStructuredPaths(ctx, state, excludedSessionIds)
+  if (scan.unreadable > 0) return { references: 0, unreadable: scan.unreadable, scanned: scan.scanned }
+  const prefix = normalizeForCompare(dir) + (process.platform === 'win32' ? '\\' : '/')
+  let references = 0
+  for (const path of scan.paths) {
+    if (path.startsWith(prefix)) references += 1
+  }
+  return { references, unreadable: 0, scanned: scan.scanned }
 }
 
 /**
@@ -709,6 +782,27 @@ async function findSessionsSharingCwd(ctx, sessionId, dir) {
 }
 
 /**
+ * How many of this Session's produced files are also referenced by another stored
+ * Session. Cached briefly because the scan decompresses every other log (about
+ * 1.5 s on a 57-session store) and the dialog can be reopened repeatedly.
+ */
+async function producedAccounting(ctx, state, sessionId, files, childIds) {
+  if (!(state.scopeAccounting instanceof Map)) state.scopeAccounting = new Map()
+  const key = files
+    .map((file) => file.path)
+    .sort()
+    .join('|')
+  const cached = state.scopeAccounting.get(sessionId)
+  if (cached !== undefined && cached.key === key && Date.now() - cached.at < 60000) return cached.value
+  const scan = await scanOtherSessionStructuredPaths(ctx, state, new Set([sessionId, ...childIds]))
+  const shared =
+    scan.unreadable > 0 ? files.length : files.filter((file) => scan.paths.has(normalizeForCompare(file.path))).length
+  const value = { total: files.length, shared, exclusive: files.length - shared, unreadable: scan.unreadable }
+  state.scopeAccounting.set(sessionId, { at: Date.now(), key, value })
+  return value
+}
+
+/**
  * Everything the confirmation dialog needs before the user picks a scope:
  * the Session's cwd, whether it is safe and unshared, and the produced files.
  */
@@ -729,6 +823,7 @@ async function buildScopeReport(ctx, state, sessionId) {
     truncated: false,
     otherSessions: [],
     blocked: null,
+    produced: null,
   }
   // One read of the session log feeds the produced-file list, the attachment
   // references and the "other" counts; the dialog never triggers a second pass.
@@ -782,6 +877,17 @@ async function buildScopeReport(ctx, state, sessionId) {
   }
 
   const logBytes = safeGet(() => settled?.sizeBytes, undefined)
+  // Only when the directory is shared: that is when "how much of this is mine"
+  // decides whether the user should use the file groups instead of the directory.
+  if (producedFiles.state === 'listed' && workdir.blocked !== null && workdir.blocked.code === 'shared') {
+    workdir.produced = await producedAccounting(
+      ctx,
+      state,
+      sessionId,
+      producedFiles.files,
+      children.map((child) => child.id),
+    )
+  }
   return {
     sessionId,
     cwd: cwd ?? null,
@@ -1030,7 +1136,7 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
           `${referenced.unreadable} session log(s) could not be read, so this directory cannot be proven unused; nothing was deleted`,
         )
       }
-      if (referenced.found.size > 0) {
+      if (referenced.references > 0) {
         throw codedError(
           'workdir-refused',
           'another session references files inside this directory; nothing was deleted',
@@ -1631,6 +1737,8 @@ function apply(ctx) {
     routesRegistered: false,
     /** Last `POST /client-status` body: what the browser half wired, or undefined. */
     clientStatus: undefined,
+    /** sessionId -> { at, key, value }: the produced/owned file split, TTL 60 s. */
+    scopeAccounting: new Map(),
   }
 
   resolveSessionsRoots(ctx, dshHome)

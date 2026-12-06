@@ -616,7 +616,7 @@ process.stdout.write('delete scope: a produced file another session references i
   // The other session names the file in its log, JSON-escaped.
   const otherDir = path.join(fixture.sessionsRoot, '--D-other--', OTHER)
   await mkdir(otherDir, { recursive: true })
-  await writeFile(path.join(otherDir, 'session.v4.jsonl'), `{"path":"${sharedFile.replace(/\\/g, '\\\\')}"}`)
+  await writeFile(path.join(otherDir, 'session.v4.jsonl'), JSON.stringify({ type: 'tool/call', data: { name: 'read', arguments: JSON.stringify({ file_path: sharedFile }) } }))
 
   state.eventsById[SESSION_ID] = [
     { seq: 0, type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: sharedFile }) } },
@@ -649,7 +649,7 @@ process.stdout.write('delete scope: a directory another session references is re
   state.persistence[OTHER] = {}
   const otherDir = path.join(fixture.sessionsRoot, '--D-other--', OTHER)
   await mkdir(otherDir, { recursive: true })
-  await writeFile(path.join(otherDir, 'session.v4.jsonl'), `{"note":"${inside.replace(/\\/g, '\\\\')}"}`)
+  await writeFile(path.join(otherDir, 'session.v4.jsonl'), JSON.stringify({ type: 'tool/call', data: { name: 'read', arguments: JSON.stringify({ file_path: inside }) } }))
 
   await assert.rejects(
     () =>
@@ -667,7 +667,9 @@ process.stdout.write('delete scope: a shared workdir still lists produced files\
 {
   const work = await mkdtemp(path.join(tmpdir(), 'dsh-delete-work-'))
   const own = path.join(work, 'own.txt')
+  const shared = path.join(work, 'shared.txt')
   await writeFile(own, 'own')
+  await writeFile(shared, 'shared')
 
   const fixture = await makeHome()
   const { ctx, state } = makeHost(fixture)
@@ -675,15 +677,25 @@ process.stdout.write('delete scope: a shared workdir still lists produced files\
   state.persistence[OTHER_ID] = { cwd: work }
   state.eventsById[SESSION_ID] = [
     { seq: 0, type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: own }) } },
+    { seq: 1, type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: shared }) } },
   ]
+  // The other session also touched `shared`, so only `own` is exclusive.
+  const otherDir = path.join(fixture.sessionsRoot, '--D-other--', OTHER_ID)
+  await mkdir(otherDir, { recursive: true })
+  await writeFile(path.join(otherDir, 'session.v4.jsonl'), JSON.stringify({ type: 'tool/call', data: { name: 'read', arguments: JSON.stringify({ file_path: shared }) } }))
 
   const report = await plugin.buildScopeReport(ctx, fakeState(fixture), SESSION_ID)
   assert.equal(report.workdir.blocked.code, 'shared', 'the directory itself is refused')
   assert.equal(report.producedFiles.state, 'listed', 'produced files stay available for a shared directory')
-  assert.deepEqual(report.producedFiles.files.map((file) => path.basename(file.path)), ['own.txt'])
+  assert.deepEqual(report.producedFiles.files.map((file) => path.basename(file.path)), ['own.txt', 'shared.txt'])
+  assert.deepEqual(
+    report.workdir.produced,
+    { total: 2, shared: 1, exclusive: 1, unreadable: 0 },
+    'the dialog can say how much of the directory belongs to this session',
+  )
   await rm(work, { recursive: true, force: true })
   await rm(fixture.home, { recursive: true, force: true })
-  ok('shared workdir: directory refused, produced files still listed')
+  ok('shared workdir: directory refused, produced files listed, exclusive/shared counted')
 }
 
 process.stdout.write('delete scope: per-file selection and deliverable/process grouping\n')

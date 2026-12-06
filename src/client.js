@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '0.2.5'
+    var VERSION = '0.2.6'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -240,6 +240,11 @@ window.__ModuleLoader__.load({
           scopeGroupDetail: function (count, bytes) {
             return count + ' 个' + (bytes ? ' · ' + bytes : '')
           },
+          scopeWorkdirOwned: function (total, exclusive, shared) {
+            return '本会话文件 ' + total + ' 个（独占 ' + exclusive + ' · 共用 ' + shared + '）'
+          },
+          scopeWorkdirHint: '整目录删除已禁用；请用「过程文件 / 成果」只删本会话的文件',
+          scopeProducedNote: '被其它会话引用的文件会保留',
           scopeDeliverables: '成果',
           scopeProcess: '过程文件',
           scopeProducedNone: '会话记录里没有可解析的写入路径',
@@ -301,6 +306,11 @@ window.__ModuleLoader__.load({
         scopeGroupDetail: function (count, bytes) {
           return count + (bytes ? ' · ' + bytes : '')
         },
+        scopeWorkdirOwned: function (total, exclusive, shared) {
+          return 'This session owns ' + total + ' file(s): ' + exclusive + ' exclusive, ' + shared + ' shared'
+        },
+        scopeWorkdirHint: 'Deleting the whole directory is disabled; use the file groups to remove only this session’s files',
+        scopeProducedNote: 'Files another session references are kept',
         scopeDeliverables: 'Deliverables',
         scopeProcess: 'Working files',
         scopeProducedNone: 'The session log names no writable file paths',
@@ -523,6 +533,25 @@ window.__ModuleLoader__.load({
                       'span',
                       { key: 'blocked', style: { display: 'block', fontSize: '11px', lineHeight: '16px', color: 'var(--dsw-alias-state-error-primary, #e5534b)' } },
                       blockedText(text, scope),
+                    )
+                  : null,
+                // When the directory is shared, show how much of it is this session's.
+                blocked !== null && blocked !== undefined && blocked.code === 'shared' && workdir.produced
+                  ? React.createElement(
+                      'span',
+                      { key: 'owned', style: { display: 'block', fontSize: '11px', lineHeight: '16px', opacity: 0.85 } },
+                      text.scopeWorkdirOwned(
+                        workdir.produced.total,
+                        workdir.produced.exclusive,
+                        workdir.produced.shared,
+                      ),
+                    )
+                  : null,
+                blocked !== null && blocked !== undefined && blocked.code === 'shared'
+                  ? React.createElement(
+                      'span',
+                      { key: 'hint', style: { display: 'block', fontSize: '11px', lineHeight: '16px', opacity: 0.7 } },
+                      text.scopeWorkdirHint,
                     )
                   : null,
               ]),

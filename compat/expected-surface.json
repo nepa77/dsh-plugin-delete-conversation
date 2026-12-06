@@ -1,6 +1,6 @@
 {
   "plugin": "dsh-plugin-delete-conversation",
-  "pluginVersion": "0.2.5",
+  "pluginVersion": "0.2.6",
   "adaptedFor": {
     "capturedAt": "2026-12-06",
     "dshBuild": "DSH desktop nightly (profile 'desktop'), captured from the live inspector surface of the running Host and Client plus the installed upgrade guide",
@@ -135,10 +135,10 @@
       "id": "cross-session reference scan",
       "where": "host",
       "access": "readSessionLogText() over every *other* stored Session's log; needleVariants(); scanOtherSessionLogs()",
-      "expected": "A reference is any occurrence of the needle in another Session's log text. Windows paths must be searched in JSON-escaped form too (a log stores D:\\\\x, not D:\\x), and forward-slash spellings as well. The log is append-only MULTI-FRAME zstd: every magic-delimited frame is decompressed. readSessionLogText returns null when it cannot decode a log (too large, zstd unavailable), and callers MUST treat that as 'might reference everything': keep the file/object, refuse the directory, and report why.",
-      "code": "src/index.js: readSessionLogText(), needleVariants(), scanOtherSessionLogs(), filterSharedProducedFiles(), dirReferencedByOthers()",
+      "expected": "Attachment ids are matched as substrings anywhere in another Session's log (a sha256 id is unambiguous). Path references for produced files and working directories are NOT: only structured `tool/call` arguments count, because a path merely mentioned in a shell command, a report, or a search result does not mean the other Session depends on it — a false 'shared' blocks deletion forever. Windows paths are JSON-escaped inside the log (D:\\\\x) and may be spelled with forward slashes. The log is append-only MULTI-FRAME zstd: every magic-delimited frame is decompressed. readSessionLogText returns null when it cannot decode a log (too large, zstd unavailable), and callers MUST treat that as 'might reference everything': keep the file/object, refuse the directory, and report why.",
+      "code": "src/index.js: readSessionLogText(), needleVariants(), scanOtherSessionLogs() (ids), structuredReferences(), scanOtherSessionStructuredPaths() (paths), filterSharedProducedFiles(), dirReferencedByOthers()",
       "failureMode": "optional — without the scan, shared attachments and files would be deleted and shared working directories removed; the shipped behaviour instead keeps/refuses",
-      "observed": "added in 0.2.2; the JSON-escaped variant and the multi-frame requirement were both found by probing real logs (a single-shot decompress had produced a wrong 'file not mentioned' conclusion)"
+      "observed": "added in 0.2.2; 0.2.6 narrowed path references to structured tool-call arguments after a real false positive: an analysis Session that merely printed a path marked every file as shared"
     },
     {
       "id": "domain:schedule",

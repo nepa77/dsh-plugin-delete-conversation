@@ -123,7 +123,7 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 | `src/index.js` | `deleteConversation()` | 删除步骤与顺序；归档前置 + 失败回滚闸门；范围删除 |
 | `src/index.js` | `buildScopeReport()`、`workdirGuard()`、`measureDirectory()`、`findSessionsSharingCwd()` | 删除范围的可行性、护栏与预览数据 |
 | `src/index.js` | `collectAttachmentRefs()`、`attachmentObjectPath()`、`removeAttachmentObjects()`、`readSessionLogText()` | 「其他」里的附件对象与跨会话引用计数（多帧 zstd 只用于这里） |
-| `src/index.js` | `scanOtherSessionLogs()`、`needleVariants()`、`filterSharedProducedFiles()`、`dirReferencedByOthers()` | 跨会话引用扫描：产出文件按路径、工作目录按目录前缀；解不出来的日志一律按"可能共享"处理 |
+| `src/index.js` | `scanOtherSessionLogs()`、`needleVariants()`、`filterSharedProducedFiles()`、`dirReferencedByOthers()` | 跨会话引用扫描：附件按 id 全文匹配；**产出文件与工作目录只看结构化工具参数**（`structuredReferences()` 解析它人的 `tool/call` 参数，文字提及不算依赖）；解不出来的日志一律按"可能共享"处理 |
 | `src/index.js` | `listChildSessions()`、`scheduleTasksTable()`、`listSchedulesFor()`、`removeSchedulesFor()` | 「其他」里的子会话与定时任务 |
 | `src/index.js` | `readSessionEvents()`、`extractProducedFiles()`、`resolveProducedFiles()` | 从会话事件里找产出文件 |
 | `src/index.js` | `buildDoctorReport()` | 依赖面清单；**新增依赖面必须同时加进这里** |
