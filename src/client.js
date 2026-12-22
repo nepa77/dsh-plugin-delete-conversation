@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '0.3.0'
+    var VERSION = '0.3.1'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -90,7 +90,14 @@ window.__ModuleLoader__.load({
       '.dsh-delete-conversation-card button{padding:4px 12px;border:1px solid var(--dsw-alias-border-l3,#d0d7de);border-radius:8px;background:transparent;color:inherit;font:inherit;cursor:pointer}' +
       '.dsh-delete-conversation-card button:disabled{opacity:.5;cursor:not-allowed}' +
       '.dsh-delete-conversation-card .dsh-delete-conversation-danger{color:var(--dsw-alias-state-error-primary,#e5534b);border-color:currentColor}' +
-      '.dsh-delete-conversation-card .dsh-delete-conversation-failure{margin:0 0 10px;color:var(--dsw-alias-state-error-primary,#e5534b)}'
+      '.dsh-delete-conversation-card .dsh-delete-conversation-failure{margin:0 0 10px;color:var(--dsw-alias-state-error-primary,#e5534b)}' +
+      // C: the shipped Modal has overflow:hidden and no max-height ("consumers cap
+      // growth with max-height: 100%"). Cap the dialog, and let OUR content column
+      // scroll so the product's footer (取消 / 删除) always stays in the viewport.
+      '.dsh-delete-conversation-dialog{max-height:100%}' +
+      '.dsh-delete-conversation-scroll{overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;max-height:calc(100vh - 280px);padding-right:2px}' +
+      // the self-rendered fallback dialog: one card, cap it and scroll inside it.
+      '.dsh-delete-conversation-card{max-height:calc(100vh - 32px);overflow-y:auto}'
 
     /* ---------------------------------------------------------------- *
      * helpers
@@ -279,7 +286,9 @@ window.__ModuleLoader__.load({
           blockedHome: '拒绝删除用户主目录',
           blockedDshHome: '拒绝删除 DSH 数据目录',
           blockedInstall: '拒绝删除 DSH 安装目录',
-          blockedShared: '该目录还被其它会话使用，删除会破坏它们',
+          blockedShared: function (count) {
+            return '该目录还被另外' + count + '个会话使用，删除会破坏它们，整目录删除已禁用'
+          },
           deletedWithDir: '已删除会话与工作目录',
           armed: '再次点击确认删除',
           idle: '删除会话',
@@ -350,7 +359,9 @@ window.__ModuleLoader__.load({
         blockedHome: 'Refusing to delete the user home directory',
         blockedDshHome: 'Refusing to delete the DSH data directory',
         blockedInstall: 'Refusing to delete the DSH installation directory',
-        blockedShared: 'Other sessions use this directory; deleting it would destroy their data',
+        blockedShared: function (count) {
+          return 'This directory is still used by ' + count + ' other session(s); deleting it would destroy them. Whole-directory deletion is disabled.'
+        },
         deletedWithDir: 'Session and working directory deleted',
         armed: 'Click again to confirm',
         idle: 'Delete session',
@@ -426,8 +437,10 @@ window.__ModuleLoader__.load({
       if (code === 'dsh-home' || code === 'inside-dsh-home') return text.blockedDshHome
       if (code === 'install-directory') return text.blockedInstall
       if (code === 'shared') {
+        // Count only — the old inline list of 60+ session ids made the dialog
+        // taller than the viewport. The full list is still in the /scope JSON.
         const others = Array.isArray(blocked.otherSessions) ? blocked.otherSessions : []
-        return text.blockedShared + (others.length > 0 ? ' (' + others.map((entry) => entry.id).join(', ') + ')' : '')
+        return text.blockedShared(others.length)
       }
       return blocked.message || ''
     }
@@ -792,6 +805,13 @@ window.__ModuleLoader__.load({
               ),
             )
           }
+          // C: our own scroll column inside the Modal body — the Modal's header,
+          // description and footer stay put while this scrolls.
+          var scrollBody = React.createElement(
+            'div',
+            { key: 'scroll', className: 'dsh-delete-conversation-scroll' },
+            body,
+          )
           return React.createElement(
             Modal,
             {
@@ -800,6 +820,7 @@ window.__ModuleLoader__.load({
               closeLabel: text.close,
               title: text.confirmTitle,
               description: text.confirmDescription(request.displayTitle),
+              className: 'dsh-delete-conversation-dialog',
               footer: React.createElement('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end' } }, [
                 React.createElement(
                   Button,
@@ -813,7 +834,7 @@ window.__ModuleLoader__.load({
                 ),
               ]),
             },
-            body,
+            scrollBody,
           )
         }
 
