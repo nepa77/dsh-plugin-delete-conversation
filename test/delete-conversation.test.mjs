@@ -96,6 +96,12 @@ function makeHost({ home, sessionsRoot, names = ['storageDomain', 'workspaceRegi
         ? {
             delete: async (key) => {
               state.cacheDeletes.push(key)
+              // the shipped domain table persists per-record; mirror that in the fake
+              try {
+                await rm(path.join(home, 'storages', 'session_projcache', 'sessions', `${key}.json`), { force: true })
+              } catch {
+                /* the file may not exist */
+              }
               return true
             },
           }
@@ -826,6 +832,61 @@ process.stdout.write('0.3.0: the activity waterfall marks a session as live (Age
   assert.equal(await exists(fixture.logDir), true, 'a running turn must not be deleted')
   await rm(fixture.home, { recursive: true, force: true })
   ok('activity waterfall => session-running without stopActivity')
+}
+
+process.stdout.write('orphan projcache: a record with no log dir and no references is found, swept, and reported\n')
+{
+  const fixture = await makeHome()
+  const { ctx, state } = makeHost(fixture)
+  const cacheDir = path.join(fixture.home, 'storages', 'session_projcache', 'sessions')
+  const ghostId = 'session-ghost000-0000-4000-8000-000000000000'
+  await writeFile(
+    path.join(cacheDir, `${ghostId}.json`),
+    JSON.stringify({
+      version: 7,
+      record: { identity: { cwd: 'D:\\gone' }, rows: { title: { ver: 1, seq: 1, val: '已删会话' } } },
+    }),
+  )
+  // a record that is also referenced by the archive list must NOT be treated as orphan
+  const archivedGhostId = 'session-ghost111-0000-4000-8000-000000000000'
+  await writeFile(path.join(cacheDir, `${archivedGhostId}.json`), JSON.stringify({ version: 7, record: { rows: {} } }))
+  state.globalValue.archivedSessionIds = [...state.globalValue.archivedSessionIds, archivedGhostId]
+
+  const hostState = fakeState(fixture)
+  const scan = await plugin.scanOrphanProjcache(ctx, hostState)
+  assert.equal(scan.available, true)
+  assert.equal(scan.count, 1)
+  assert.equal(scan.items[0].id, ghostId)
+  assert.equal(scan.items[0].title, '已删会话')
+  assert.equal(scan.items[0].cwd, 'D:\\gone')
+
+  const cleaned = await plugin.cleanOrphanProjcache(ctx, hostState)
+  assert.equal(cleaned.ok, true)
+  assert.equal(cleaned.count, 1)
+  assert.deepEqual(cleaned.removed.map((entry) => entry.id), [ghostId])
+  assert.ok(state.cacheDeletes.includes(ghostId), 'the orphan goes through the domain table delete')
+  assert.equal(state.cacheDeletes.includes(archivedGhostId), false, 'a referenced record is kept')
+  assert.equal(await exists(fixture.logDir), true, 'real session data is untouched')
+  assert.equal(await exists(path.join(cacheDir, `${SESSION_ID}.json`)), true, 'the real record is kept')
+
+  const report = await plugin.buildDoctorReport(ctx, hostState)
+  assert.equal(report.orphans.available, true)
+  assert.equal(report.orphans.count, 0, 'after the sweep doctor reports no orphan (archived ghost is referenced)')
+  assert.equal(report.lastOrphanCleanup.count, 1)
+  assert.equal(report.ok, true, 'orphans never affect the required checks')
+
+  // fail-safe: without a way to enumerate real sessions nothing may be deleted
+  const blind = makeHost({ ...fixture, names: ['storageDomain'] })
+  const blindState = fakeState(fixture)
+  blindState.sessionsRoots = [path.join(fixture.home, 'no-such-root')]
+  const blindScan = await plugin.scanOrphanProjcache(blind.ctx, blindState)
+  assert.equal(blindScan.available, false, 'no session enumeration -> unavailable')
+  const blindClean = await plugin.cleanOrphanProjcache(blind.ctx, blindState)
+  assert.equal(blindClean.ok, false)
+  assert.equal(blindClean.removed.length, 0)
+
+  await rm(fixture.home, { recursive: true, force: true })
+  ok('orphan projcache detected + swept through the domain; referenced records and real sessions untouched; fails closed')
 }
 
 process.stdout.write('doctor report\n')
