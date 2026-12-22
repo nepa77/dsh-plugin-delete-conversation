@@ -814,6 +814,20 @@ process.stdout.write('delete scope: an object that is not on disk is reported as
   ok('a missing object is reported in missing + warnings, not silently ignored')
 }
 
+process.stdout.write('0.3.0: the activity waterfall marks a session as live (Agent.status is gone)\n')
+{
+  const fixture = await makeHome()
+  const { ctx } = makeHost(fixture)
+  ctx.waterfall = async (name) => (name === 'workspace/session-activity' ? [{ kind: 'turn' }] : [])
+  await assert.rejects(
+    () => plugin.deleteConversation(ctx, fakeState(fixture), SESSION_ID, { stopActivity: false }),
+    (error) => error.code === 'session-running',
+  )
+  assert.equal(await exists(fixture.logDir), true, 'a running turn must not be deleted')
+  await rm(fixture.home, { recursive: true, force: true })
+  ok('activity waterfall => session-running without stopActivity')
+}
+
 process.stdout.write('doctor report\n')
 {
   const fixture = await makeHome()

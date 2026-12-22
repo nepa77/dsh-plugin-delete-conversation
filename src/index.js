@@ -51,8 +51,8 @@ const path = require('node:path')
 
 const PACKAGE_NAME = 'dsh-plugin-delete-conversation'
 const ROUTE_PREFIX = '/dsh-plugin-delete-conversation'
-const VERSION = '0.2.9'
-const ADAPTED_FOR = 'DSH 0.2.2-rc.5 (desktop profile)'
+const VERSION = '0.3.0'
+const ADAPTED_FOR = 'DSH 0.3.0-rc.4 (desktop profile)'
 /**
  * A custom header cannot be set by a cross-origin page without a CORS preflight,
  * and this route never approves one, so drive-by web pages cannot reach it.
@@ -140,6 +140,23 @@ function isRunning(agents, sessionId) {
   if (agent === undefined) return false
   const status = safeGet(() => agent.status, undefined)
   return status === 'running'
+}
+
+/**
+ * 0.3.0 removed `Agent.status`: "what still runs for this Session" is now the
+ * `workspace/session-activity` waterfall (turn, jobs, subagents, schedules) — the
+ * registry itself asks it before archiving without stopActivity. Returns
+ * undefined when the waterfall is unavailable (older builds), so the caller can
+ * fall back to the old status field.
+ */
+async function sessionActivity(ctx, sessionId) {
+  if (typeof ctx?.waterfall !== 'function') return undefined
+  try {
+    const activity = await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
+    return Array.isArray(activity) ? activity.length > 0 : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** Run `whenReady(service)` as soon as `name` is resolvable, then stop caring. */
@@ -976,7 +993,13 @@ async function buildDoctorReport(ctx, state) {
 
   check('webServer.register', 'required', typeof ctx.get('webServer')?.register === 'function', 'ctx.get("webServer").register({kind,path,handler})')
   check('sessions.get', 'optional', typeof ctx.get('sessions')?.get === 'function', 'detects a live Session')
-  check('agents.get', 'optional', typeof ctx.get('agents')?.get === 'function', 'detects a running turn, polled after the stop request')
+  check('agents.get', 'optional', typeof ctx.get('agents')?.get === 'function', 'detects a live agent; the running-turn check uses the workspace/session-activity waterfall (0.3.0 removed Agent.status)')
+  check(
+    'workspace/session-activity waterfall',
+    'optional',
+    typeof ctx.waterfall === 'function',
+    'the shipped "what still runs for this Session" question — polled after the stop request; falls back to Agent.status on older builds',
+  )
   check('sessionPersistence.stat', 'optional', typeof ctx.get('sessionPersistence')?.stat === 'function', 'reads the header (cwd) and verifies the log afterwards')
   check(
     'sessionPersistence.open',
@@ -1196,7 +1219,10 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
   }
 
   // ---- 0. stop live work, write the durable gate, let derived state clean up
-  const live = safeGet(() => sessions?.get(sessionId), undefined) !== undefined || isRunning(agents, sessionId)
+  const live =
+    safeGet(() => sessions?.get(sessionId), undefined) !== undefined ||
+    isRunning(agents, sessionId) ||
+    (await sessionActivity(ctx, sessionId)) === true
   const canArchive = typeof registry?.archiveSession === 'function'
   if (live && !stopActivity) {
     throw codedError('session-running', 'the conversation is running; pass stopActivity to stop it first')
@@ -1228,11 +1254,15 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
   // the Session exactly as it was: still listed, still unarchived.
   try {
     if (live) {
+      // 0.3.0: ask the shipped activity waterfall (turn, jobs, subagents,
+      // schedules) instead of the removed Agent.status; the old status field is
+      // still consulted for older builds.
+      const stillActive = async () => isRunning(agents, sessionId) || (await sessionActivity(ctx, sessionId)) === true
       const deadline = Date.now() + 5000
-      while (isRunning(agents, sessionId) && Date.now() < deadline) {
+      while ((await stillActive()) && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 100))
       }
-      if (isRunning(agents, sessionId)) {
+      if (await stillActive()) {
         throw codedError('session-still-running', 'the conversation is still running after the stop request — nothing was deleted')
       }
     }
@@ -1584,6 +1614,20 @@ function statusFor(code) {
   return 500
 }
 
+/**
+ * 0.3.0: `webServer.register` routes default to `auth: 'required'` (they used to be
+ * open). These routes never relied on the login session — they carry their own
+ * custom-header guard. Admit exactly the requests that present that header as
+ * anonymous; everything else goes through the normal authentication. The handler
+ * still enforces the header, so an anonymous admission grants nothing by itself.
+ */
+function routeAuth(request) {
+  const headers = request?.headers
+  if (headers === null || headers === undefined) return 'required'
+  const value = typeof headers.get === 'function' ? headers.get(REQUIRED_HEADER) : headers[REQUIRED_HEADER]
+  return typeof value === 'string' && value.length > 0 ? 'anonymous' : 'required'
+}
+
 function registerRoutes(ctx, state) {
   whenService(ctx, 'webServer', (webServer) => {
     if (state.routesRegistered) return
@@ -1617,6 +1661,8 @@ function registerRoutes(ctx, state) {
           webServer.register({
             kind: 'exact',
             path: `${ROUTE_PREFIX}/doctor`,
+            // The diagnostic route has always been open (it only reads state).
+            auth: 'anonymous',
             handler: (request, response) => respond(response, () => buildDoctorReport(ctx, state)),
           }),
         ),
@@ -1629,6 +1675,7 @@ function registerRoutes(ctx, state) {
           webServer.register({
             kind: 'exact',
             path: `${ROUTE_PREFIX}/delete`,
+            auth: routeAuth,
             handler: (request, response) =>
               respond(response, async () => {
                 const header = safeGet(() => request.headers?.[REQUIRED_HEADER], undefined)
@@ -1652,6 +1699,7 @@ function registerRoutes(ctx, state) {
           webServer.register({
             kind: 'exact',
             path: `${ROUTE_PREFIX}/scope`,
+            auth: routeAuth,
             handler: (request, response) =>
               respond(response, async () => {
                 const header = safeGet(() => request.headers?.[REQUIRED_HEADER], undefined)
@@ -1676,6 +1724,7 @@ function registerRoutes(ctx, state) {
           webServer.register({
             kind: 'exact',
             path: `${ROUTE_PREFIX}/client-status`,
+            auth: routeAuth,
             handler: (request, response) =>
               respond(response, async () => {
                 const header = safeGet(() => request.headers?.[REQUIRED_HEADER], undefined)

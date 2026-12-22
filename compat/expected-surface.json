@@ -1,13 +1,13 @@
 {
   "plugin": "dsh-plugin-delete-conversation",
-  "pluginVersion": "0.2.9",
+  "pluginVersion": "0.3.0",
   "adaptedFor": {
-    "capturedAt": "2026-12-06",
-    "dshBuild": "DSH desktop nightly (profile 'desktop'), captured from the live inspector surface of the running Host and Client plus the installed upgrade guide",
-    "runtimeVersion": "0.2.2-rc.5",
-    "referenceSource": "installed @deepseek-ai/dsh 0.2.2-rc.5 (app.asar), its docs/upgrade-guide index (v0.2.2-rc.3 and v0.2.2-rc.4 entries), and the shipped packages @deepseek-ai/dsh-client-ui-context-menu + @deepseek-ai/dsh-client-ui-workspace + @deepseek-ai/dsh-client-ui-primitives",
-    "captureMethod": "cordis_inspect_query over the live runtime: host Service/Event/Config/Tool, client Service/Slots/Builtin/Theme; plus ASAR-aware file reads of the installed package sources and upgrade guides; client registration proven by the live contextMenu.icon / shell.overlay occupant lists",
-    "lastUpgradeDiff": "0.2.2-rc.3 -> 0.2.2-rc.5: no DSH surface this plugin uses changed (the two guides cover web-search defaults and a DeepSeek refusal code). The plugin was still re-audited end to end, which found one real defect of its own: optional primitives were detected with `typeof x === 'function'`, but Modal/Button are forwardRef objects, so the confirmation dialog silently never registered and the code fell back to window.confirm. Detection is now by truthiness, the dialog renders its own overlay when the primitives are absent, and the client posts its wiring to POST /client-status so doctor reports the browser half. Previous entry (0.2.1-rc.2 -> 0.2.2-rc.3): the session menu moved to ctx.contextMenus, the legacy slot became 'rows before the built-in Archive action', action icons became {key, src?} via contextMenu.icon, MenuActionView gained danger/separatorBefore/afterContent, and archiving may now remove a Session's clean worktree."
+    "capturedAt": "2026-12-22",
+    "dshBuild": "DSH desktop nightly (profile 'desktop'), captured from the live inspector surface of the running Host and Client plus the installed upgrade guide and package sources",
+    "runtimeVersion": "0.3.0-rc.4",
+    "referenceSource": "installed @deepseek-ai/dsh 0.3.0-rc.4 (app.asar): docs/upgrade-guide index for v0.2.2-rc.5 -> v0.3.0-rc.2, @deepseek-ai/dsh-host-webserver/src/index.ts (auth ?? 'required'), @deepseek-ai/dsh-agent/src/archive-admission.ts (the turn activity listener), and the live host Service / client Slots inspectors",
+    "captureMethod": "cordis_inspect over the live runtime: host Service/Event, client Slots; plus a small ASAR reader for the installed package sources and upgrade guides; client registration proven by the live contextMenu.icon / shell.overlay occupant lists",
+    "lastUpgradeDiff": "0.2.2-rc.5 -> 0.3.0-rc.4. Two seams this plugin uses changed. (1) webServer routes now default to auth 'required' (`auth ?? 'required'` in dsh-host-webserver): a WebRoute registered without `auth` answers 401, which broke all four plugin routes (doctor included, it had always been open). Fix: the diagnostic route declares auth:'anonymous' (as it always was), and delete/scope/client-status declare a policy function that returns 'anonymous' only when the custom header is present (the handler still enforces the header) and 'required' otherwise. (2) `Agent` is now just { id: SessionId } — `agents.get(id).status` is gone, so isRunning() always returned false and the post-stop polling was skipped. Fix: ask the shipped `workspace/session-activity` waterfall (`ctx.waterfall(name, {sessionId}, () => Promise.resolve([]))`, the same call the workspace registry makes before an archive without stopActivity); it reports the turn, jobs, subagents and schedules families. Old Agent.status is kept as a fallback for older builds. Also new: SessionOrigin gained 'side' | 'rewind' — the subagent filter already requires origin === 'subagent', so those are not treated as children. Client side unchanged and verified live: contextMenu.icon occupant dsh-plugin-delete-conversation.delete active, shell.overlay occupant delete-conversation-confirm active (React 19, client primitives are now dynamic plugin packages with immediately:true, but the bare `require('<package>')` keeps returning the same exports). Storage unchanged: session.v4.jsonl.zstd (89 sessions), workspace domain v2, session_projcache v7, schedule v1. sessionPersistence.stat/open/list, workspaceRegistry archiveSession(id,{stopActivity})/detachSession/unarchiveSession/unpinSession, api-session/removed, skills.register all unchanged."
   },
   "howToRefresh": {
     "principle": "This file is a RECORD, not a contract. The contract is the live inspector surface; re-read it before trusting anything below.",
@@ -98,11 +98,20 @@
     {
       "id": "agents.get",
       "where": "host",
-      "access": "ctx.get('agents').get(sessionId)?.status === 'running'",
-      "expected": "agent registry; status is 'idle' | 'running'",
-      "code": "src/index.js: isRunning(), used before and after the stop request",
+      "access": "ctx.get('agents').get(sessionId) — Agent is now { id: SessionId } only (0.3.0)",
+      "expected": "agent registry; the Agent interface no longer carries `status` (0.3.0). Kept only as a fallback for older builds; running-turn detection moved to the workspace/session-activity waterfall.",
+      "code": "src/index.js: isRunning() (fallback), sessionActivity() (primary)",
       "failureMode": "optional",
-      "observed": "present"
+      "observed": "present; Agent.status removed in 0.3.0-rc.4 (Agent = { id: SessionId })"
+    },
+    {
+      "id": "event:workspace/session-activity (waterfall)",
+      "where": "host",
+      "access": "await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))",
+      "expected": "waterfall returning readonly SessionActivity[] (kind 'turn' | jobs | subagents | schedules). Non-empty means something still runs for the Session; the workspace registry asks it before archiving without stopActivity. After archiveSession(..., {stopActivity:true}) the plugin polls it (up to 5s) before deleting the log. Returns undefined when ctx.waterfall is missing (older builds) so isRunning(agents, ...) stays as the fallback.",
+      "code": "src/index.js: sessionActivity(), used for `live` and for the post-stop poll in deleteConversation()",
+      "failureMode": "optional — without the waterfall the old Agent.status check is used (always false on 0.3.0, so the poll would be skipped)",
+      "observed": "present; listeners: dsh-agent (turn, reads Agent.status internally), dsh-jobs, dsh-subagent, dsh-schedule"
     },
     {
       "id": "sessionPersistence.stat",
@@ -170,11 +179,11 @@
     {
       "id": "webServer.register",
       "where": "host",
-      "access": "ctx.get('webServer').register({kind:'exact', path, handler}) => disposer",
-      "expected": "handler(request, response) with a Node-style readable request and a writeHead/setHeader/end response; duplicate (kind,path) throws",
-      "code": "src/index.js: registerRoutes() — GET <prefix>/doctor, POST <prefix>/delete",
-      "failureMode": "required — the Client row surfaces 404/405 and points at the doctor route",
-      "observed": "present"
+      "access": "ctx.get('webServer').register({kind:'exact', path, auth, handler}) => disposer",
+      "expected": "handler(request, response, peer?) with a Node-style readable request and a writeHead/setHeader/end response; duplicate (kind,path) throws. 0.3.0: `auth?: WebAuthenticationRule` = 'anonymous' | 'required' | 'deny' | (request) => policy; omitting it means 'required' (was open). The plugin sets auth:'anonymous' on the read-only doctor route (as it always was) and a policy function on delete/scope/client-status: 'anonymous' when the custom header is present (the handler still enforces it), otherwise 'required'.",
+      "code": "src/index.js: routeAuth() + registerRoutes() — GET <prefix>/doctor, POST <prefix>/delete, /scope, /client-status",
+      "failureMode": "required — with the default auth ('required') an unauthenticated request gets 401 before the handler; the Client row then reports HTTP 401/404/405 and points at the doctor route",
+      "observed": "present; without auth the four routes answered 401 on 0.3.0-rc.4 (the regression this adaptation fixes)"
     },
     {
       "id": "event:workspace/session-stop",

@@ -7,7 +7,7 @@ description: 当「删除会话」插件的菜单行不工作、消失或报错�
 
 Harness 的插件接口不承诺长期稳定，而本插件必须触碰一些 Harness 没有当作公开 API 的内部能力（会话持久化的磁盘布局、工作区存储域、会话停止路径）。因此它按"随时可以重新适配"来设计：宿主半边不导入任何 `@deepseek-ai/*` 包，所有能力都用 `ctx.get(名称)` 取用并做能力检测；也不声明 `@deepseek-ai/dsh-*` 的 peer 依赖，升级不会因为版本门被拒绝加载。
 
-**版本 0.2.2。** 本插件不与其他 bundle 共享代码，所以 Harness 升级只会影响 `compat/expected-surface.json` 里列出的那些接口面。
+**版本 0.3.0。** 本插件不与其他 bundle 共享代码，所以 Harness 升级只会影响 `compat/expected-surface.json` 里列出的那些接口面。
 
 ## 收到问题报告时的第一步
 
@@ -46,14 +46,14 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 | `workspaceRegistry.archiveSession(id, {stopActivity:true})` | 先写归档闸门，再发 `workspace/session-stop`；这个顺序是安全性的来源 | 方法改名或消失：必须保留"先写闸门、再停止"的顺序。若只能自己发事件，payload 是 `{sessionId}`，用 `ctx.parallel` 派发 |
 | `workspaceRegistry.list()` → `Workspace.detachSession(id)` | 唯一会从 `sessionIds` 里移除会话的官方写入路径 | 消失时自动退化为直接写 `workspaces` 表（保留所有未修改字段） |
 | `workspaceRegistry.unarchiveSession` / `unpinSession` | 清理归档/置顶归属，走 registry 自己的串行写链 | 消失时退化为直接写域 global，并等 `pendingMutation` 结束 |
-| `ctx.get('sessions').get(id)`、`ctx.get('agents').get(id)?.status` | 判断会话是否存活、回合是否仍在运行 | 缺失时无法判断运行状态，应把缺失当成 `required`，不要盲删 |
+| `ctx.get('sessions').get(id)`、`ctx.get('agents').get(id)` | `sessions.get` 判断会话是否存活。**0.3.0 起 `Agent` 只有 `{ id }`，没有 `status`**——判断"回合是否仍在运行"要问 `ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))`：返回 `SessionActivity[]`（`turn` / jobs / subagents / schedules），非空即仍在活动；`archiveSession(..., {stopActivity:true})` 之后照旧最多轮询 5 秒等它变空。旧的 `agent.status === 'running'` 只作为老版本回退 | 两个都缺失时无法判断运行状态，不要盲删；`waterfall` 缺失时退回旧 status 字段 |
 | `ctx.get('sessionPersistence').stat(id)` | 读 header（`cwd`）并在删除后复核；0.2.1 起快照多了一个 `formatStatus?: 'current' \| 'migration-required'`，只作信息用。`sizeBytes` 用来在弹窗里显示日志大小 | 可选。注意这个接口在任何版本都是只追加的：**没有删除方法**，日志由插件自己删 |
 | `ctx.get('sessionPersistence').open(id, 'read')` → `read(offset, length)` | 读取会话事件，用来找"这个会话写过哪些文件"。`read` 返回 `{eventState, events}`，`offset` 是事件序号；每页 200 条，最多 2 万条。`tool/call` 事件的 `data.arguments` 是 JSON 字符串，`assistant/message` 的 `content` 里有 `file`/`image` 块（带 `attachment.name`） | 不可用或解析失败时，"产出文件"降级为"无法列出"，删除与其它范围不受影响。**不要**自己去解压 `session.v4.jsonl.zstd`：它是追加式多帧 zstd，单帧解压只会读到第一帧 |
 | `ctx.get('sessionPersistence').list()` | 列出所有会话快照（含 `header.cwd`），用来判断"这个工作目录是否还被别的会话使用" | 不可用时无法判断共享，因此工作目录选项一律按 blocked 处理（宁可不给勾） |
 | 工作目录删除的护栏 | 拒绝：文件系统根、用户主目录、`<dshHome>`、DSH 安装目录及其上级；其它会话的 cwd 等于或位于该目录内时禁止；删除前先 `rename` 到 `<dir>.dsh-deleting-<时间戳>`（原子预检，可回滚），删完会话数据后再递归删 | 护栏只依赖 `os.homedir()`、`process.execPath` 与 `state.dshHome`，不依赖 DSH 契约 |
 | 会话日志的磁盘布局 | `<dshHome>/sessions/<projectKey(cwd)>/<sessionId>/session.v*.jsonl[.zstd]` | 布局变化时改 `findSessionDirs()`；插件按 id 在候选根目录下扫描，不自己计算 projectKey。JSONL 后端的根来自一个必填 Config 字段且没有环境变量，因此候选根包括 `DSH_SESSIONS_DIR`、`DSH_SESSION_ROOT`、`ctx.config.sessionsRoot`、`<dshHome>/sessions`，以及 `dshHome` 下任何名为 `sessions` 的目录 |
 | `session_projcache` 域 | 域 `session_projcache` v7，`per-record` 布局，表 `sessions`，键是 SessionId | 域不可用时自动退化为直接删 `<dshHome>/storages/session_projcache/sessions/<id>.json`（派生数据） |
-| `ctx.get('webServer').register({kind,path,handler})` | `handler(request, response)`，Node 风格的 request 与带 `writeHead/setHeader/end` 的 response | 路由形状变化：浏览器半边会收到 404/405 并提示去看 doctor。也可以迁移到 `connection` 的 `POST api/<endpoint>` JSON-RPC；若愿意引入构建步骤，可以改用 `@Remote` + `ctx.remote` |
+| `ctx.get('webServer').register({kind,path,auth,handler})` | `handler(request, response, peer?)`，Node 风格的 request 与带 `writeHead/setHeader/end` 的 response。**0.3.0 起 `auth?: WebAuthenticationRule`（`'anonymous' \| 'required' \| 'deny' \| (request) => policy`），不写就是 `'required'`**：旧路由不带 `auth` 会得到 401（`doctor` 也一样）。本插件：`doctor` 声明 `auth:'anonymous'`（它本来就开放）；`delete` / `scope` / `client-status` 用一个策略函数——带自定义头的请求 `'anonymous'`（handler 仍会校验这个头），其余 `'required'` | 路由形状变化：浏览器半边会收到 401/404/405 并提示去看 doctor。也可以迁移到 `connection` 的 `POST api/<endpoint>` JSON-RPC；若愿意引入构建步骤，可以改用 `@Remote` + `ctx.remote` |
 | `ctx.emit('api-session/removed', sessionId)` | Harness 自带的"会话已离开存活注册表"通知，各消费方据此重建列表 | 事件改名时，删除后列表可能残留，需要改成新的通知方式 |
 | `ctx.get('skills').register({name,description,source,content})` | 把本手册注册成运行时技能。`source` 是**必填**字符串（`'runtime'`），缺了不会注册失败，但每次加载都会报 `loaded skill "<name>" source must be a string` | 可选，失败只记录日志；若技能能出现在目录里却加载失败，先查 `source` |
 
@@ -70,7 +70,19 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 | bundle 加载约定 | 一个 classic script 只注册工厂：`window.__ModuleLoader__.load({ id, factory })`，工厂返回 `{ apply, inject }`，并且只能 `require()` 平台基线模块 | 约定变化时菜单动作与回退行都不会出现——先用 `Slots.listSubTree` 与 `contextMenus` 的注册情况确认，再改 `src/client.js` 的包装层，或改为真正的构建产物 |
 | 主题变量 | `--dsw-alias-state-error-primary`、`--dsw-alias-interactive-bg-hover-danger`、`--dsw-alias-label-caption` | 都带字面量兜底，改名只影响颜色；用 client `Theme.listTokens` 核对新名字 |
 
-## 最近一次适配的记录（0.2.2-rc.3 → 0.2.2-rc.5，含一次功能审查）
+## 最近一次适配的记录（0.2.2-rc.5 → 0.3.0-rc.4）
+
+先跑 `plugin_manager list_version_exemptions` 得到 `0.3.0-rc.4`；doctor 当时返回 **401**（不是 404）就说明路由还在、但被新的鉴权挡住了。把升级指南索引里 `v0.2.2-rc.5` → `v0.3.0-rc.2` 之间的条目全部过一遍，只有两处命中：
+
+| 变化 | 影响 | 处理 |
+|---|---|---|
+| `webServer.register` 的 `WebRoute` 新增 `auth?: WebAuthenticationRule`，**不写默认 `'required'`**（`dsh-host-webserver/src/index.ts`: `auth ?? 'required'`） | 四条插件路由（含一向开放的 doctor）全部 401；浏览器也打不通 | `doctor` → `auth:'anonymous'`；`delete` / `scope` / `client-status` → 策略函数：带 `x-dsh-plugin-delete-conversation` 头才 `'anonymous'`，否则 `'required'`。`verify-live.ps1` 的"无头被拒"断言改为接受 401 或 403 |
+| `Agent` 接口只剩 `{ id: SessionId }`，**`status` 没了** | `isRunning()` 永远 false → 删正在运行的会话时不再轮询是否停下 | 改用官方的 `ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))`（`dsh-workspace` 自己也这么问），非空即仍有 turn/jobs/subagents/schedules；旧的 `agent.status` 保留为回退 |
+| `SessionOrigin` 多了 `'side'` \| `'rewind'`（0.2.2-rc.3 起） | 无影响 | 子会话判定本来就只认 `origin === 'subagent'`，side/rewind 不会被当子会话递归删除 |
+| 客户端：`ui-slots` / `ui-primitives` / `ui-dockkit` 变成 `immediately` 动态插件包（推荐 `<包>/client` 写法）；React 19；list/factory slot 多包一层 DOM；新增 `useTheme` 等标准 props | 无影响 | 指南承诺浏览器里 `require('<包>')` 与 `require('<包>/client')` 等价；实机确认 `contextMenu.icon` 的 `dsh-plugin-delete-conversation.delete` 与 `shell.overlay` 的 `delete-conversation-confirm` 都是 active（客户端半边照常加载）。标准 props 只有手写 slot props 才需要关心，本插件不手写 |
+| 未变 | — | 日志仍 `session.v4.jsonl.zstd`（89 个会话）；`workspace` 域 v2、`session_projcache` v7、`schedule` v1；`sessionPersistence.stat/open/list`、`workspaceRegistry.archiveSession(id,{stopActivity})` / `detachSession` / `unarchive` / `unpin`、`api-session/removed`、`skills.register` 全部原样 |
+
+## 上一次适配的记录（0.2.2-rc.3 → 0.2.2-rc.5，含一次功能审查）
 
 这次升级的完整结论也记在 `compat/expected-surface.json` 的 `lastUpgradeDiff` 里，可作为下一次的参照。判断顺序：先用 `plugin_manager list_version_exemptions` 拿到 `runtimeVersion`，再跑 doctor，然后读安装目录里的 `docs/upgrade-guide/README.md` 索引挑出与插件依赖面相关的 guide，最后按上面"第一步"重采实时契约，只改真正变了的那一处。
 

@@ -85,8 +85,11 @@ if ($doctor.text.StartsWith('{')) {
 }
 
 Section 'route guards'
+# (0.3.0: routes default to auth 'required', so a header-less request is refused
+#  with 401 before it reaches the handler; an authenticated browser peer still
+#  gets the handler's 403.)
 $noHeader = Get-Text "$Base$prefix/delete" 'POST' $null "{`"sessionId`":`"$fabricated`"}"
-Check 'a request without the custom header is refused' ($noHeader.status -eq 403) "(status $($noHeader.status))"
+Check 'a request without the custom header is refused' ($noHeader.status -eq 403 -or $noHeader.status -eq 401) "(status $($noHeader.status))"
 
 Section 'real services, fabricated session id (deletes nothing)'
 $guarded = Get-Text "$Base$prefix/delete" 'POST' @{ 'x-dsh-plugin-delete-conversation' = '1' } "{`"sessionId`":`"$fabricated`"}"
