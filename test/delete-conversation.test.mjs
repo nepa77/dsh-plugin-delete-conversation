@@ -834,7 +834,7 @@ process.stdout.write('0.3.0: the activity waterfall marks a session as live (Age
   ok('activity waterfall => session-running without stopActivity')
 }
 
-process.stdout.write('orphan projcache: a record with no log dir and no references is found, swept, and reported\n')
+process.stdout.write('orphan projcache: offered by /scope, removed only when the dialog scope ticks scope.orphans\n')
 {
   const fixture = await makeHome()
   const { ctx, state } = makeHost(fixture)
@@ -860,25 +860,35 @@ process.stdout.write('orphan projcache: a record with no log dir and no referenc
   assert.equal(scan.items[0].title, '已删会话')
   assert.equal(scan.items[0].cwd, 'D:\\gone')
 
-  const cleaned = await plugin.cleanOrphanProjcache(ctx, hostState)
-  assert.equal(cleaned.ok, true)
-  assert.equal(cleaned.count, 1)
-  assert.deepEqual(cleaned.removed.map((entry) => entry.id), [ghostId])
-  assert.ok(state.cacheDeletes.includes(ghostId), 'the orphan goes through the domain table delete')
-  assert.equal(state.cacheDeletes.includes(archivedGhostId), false, 'a referenced record is kept')
-  assert.equal(await exists(fixture.logDir), true, 'real session data is untouched')
-  assert.equal(await exists(path.join(cacheDir, `${SESSION_ID}.json`)), true, 'the real record is kept')
+  const offered = await plugin.buildScopeReport(ctx, hostState, SESSION_ID)
+  assert.equal(offered.orphans.available, true)
+  assert.equal(offered.orphans.count, 1, '/scope offers the orphan row')
+  assert.equal(offered.orphans.items[0].id, ghostId)
+  assert.ok(offered.orphans.bytes > 0, 'its size is offered for the label')
+  assert.equal(state.cacheDeletes.length, 0, 'reading never deletes anything')
 
-  const report = await plugin.buildDoctorReport(ctx, hostState)
-  assert.equal(report.orphans.available, true)
-  assert.equal(report.orphans.count, 0, 'after the sweep doctor reports no orphan (archived ghost is referenced)')
-  assert.equal(report.lastOrphanCleanup.count, 1)
-  assert.equal(report.ok, true, 'orphans never affect the required checks')
+  const result = await plugin.deleteConversation(ctx, hostState, SESSION_ID, { scope: { orphans: true } })
+  assert.equal(result.ok, true)
+  assert.equal(result.removed.orphans.count, 1)
+  assert.equal(result.removed.orphans.removed[0].id, ghostId)
+  assert.ok(state.cacheDeletes.includes(ghostId), 'the orphan goes through the domain table delete')
+  assert.equal(await exists(path.join(cacheDir, `${ghostId}.json`)), false)
+  assert.equal(await exists(path.join(cacheDir, `${archivedGhostId}.json`)), true, 'a referenced record is kept')
+
+  // without the checkbox nothing global is touched
+  const fixture2 = await makeHome()
+  const second = makeHost(fixture2)
+  const cacheDir2 = path.join(fixture2.home, 'storages', 'session_projcache', 'sessions')
+  await writeFile(path.join(cacheDir2, `${ghostId}.json`), JSON.stringify({ version: 7, record: { rows: {} } }))
+  const plain = await plugin.deleteConversation(second.ctx, fakeState(fixture2), SESSION_ID, { scope: {} })
+  assert.equal(plain.removed.orphans, undefined, 'no orphan cleanup unless the checkbox was ticked')
+  assert.equal(second.state.cacheDeletes.includes(ghostId), false)
+  assert.equal(await exists(path.join(cacheDir2, `${ghostId}.json`)), true)
 
   // fail-safe: without a way to enumerate real sessions nothing may be deleted
-  const blind = makeHost({ ...fixture, names: ['storageDomain'] })
-  const blindState = fakeState(fixture)
-  blindState.sessionsRoots = [path.join(fixture.home, 'no-such-root')]
+  const blind = makeHost({ ...fixture2, names: ['storageDomain'] })
+  const blindState = fakeState(fixture2)
+  blindState.sessionsRoots = [path.join(fixture2.home, 'no-such-root')]
   const blindScan = await plugin.scanOrphanProjcache(blind.ctx, blindState)
   assert.equal(blindScan.available, false, 'no session enumeration -> unavailable')
   const blindClean = await plugin.cleanOrphanProjcache(blind.ctx, blindState)
@@ -886,7 +896,8 @@ process.stdout.write('orphan projcache: a record with no log dir and no referenc
   assert.equal(blindClean.removed.length, 0)
 
   await rm(fixture.home, { recursive: true, force: true })
-  ok('orphan projcache detected + swept through the domain; referenced records and real sessions untouched; fails closed')
+  await rm(fixture2.home, { recursive: true, force: true })
+  ok('orphan projcache offered by /scope, cleaned only via scope.orphans; referenced records / unticked cases untouched; fails closed')
 }
 
 process.stdout.write('doctor report\n')

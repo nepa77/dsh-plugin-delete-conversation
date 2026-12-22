@@ -51,7 +51,7 @@ const path = require('node:path')
 
 const PACKAGE_NAME = 'dsh-plugin-delete-conversation'
 const ROUTE_PREFIX = '/dsh-plugin-delete-conversation'
-const VERSION = '0.3.5'
+const VERSION = '0.3.6'
 const ADAPTED_FOR = 'DSH 0.3.0-rc.4 (desktop profile)'
 /**
  * A custom header cannot be set by a cross-origin page without a CORS preflight,
@@ -910,6 +910,18 @@ async function buildScopeReport(ctx, state, sessionId) {
   }
 
   const logBytes = safeGet(() => settled?.sizeBytes, undefined)
+  // Orphan projection-cache records (global): the dialog shows them as an optional
+  // row when there are any. scanOrphanProjcache fails safe (available:false → 0).
+  let orphanScan
+  try {
+    orphanScan = await scanOrphanProjcache(ctx, state)
+  } catch {
+    orphanScan = { available: false, count: 0, items: [] }
+  }
+  const orphanBytes = (orphanScan.items ?? []).reduce(
+    (total, item) => total + (typeof item.bytes === 'number' ? item.bytes : 0),
+    0,
+  )
   // Only when the directory is shared: that is when "how much of this is mine"
   // decides whether the user should use the file groups instead of the directory.
   if (producedFiles.state === 'listed' && workdir.blocked !== null && workdir.blocked.code === 'shared') {
@@ -936,6 +948,9 @@ async function buildScopeReport(ctx, state, sessionId) {
       subagents: children,
       schedules: { count: scheduleKeys.length, keys: scheduleKeys },
     },
+    orphans: orphanScan.available
+      ? { available: true, count: orphanScan.count, bytes: orphanBytes, items: orphanScan.items }
+      : { available: false, count: 0, bytes: 0, items: [] },
     readError: produced.error ?? null,
   }
 }
@@ -1128,7 +1143,6 @@ async function cleanOrphanProjcache(ctx, state) {
       bytes: 0,
       count: 0,
     }
-    state.lastOrphanCleanup = result
     return result
   }
   const removed = []
@@ -1150,36 +1164,6 @@ async function cleanOrphanProjcache(ctx, state) {
     }
   }
   const result = { at, ok: true, removed, refused, bytes, count: removed.length }
-  state.lastOrphanCleanup = result
-  return result
-}
-
-/**
- * Startup sweep: the previous process may have re-created projection-cache rows for
- * Sessions that were deleted while still held in memory. Remove those orphans once
- * the services they depend on are up; retry a couple of times on a slow boot.
- */
-async function sweepOrphanProjcache(ctx, state, attempts = 3) {
-  let result
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    result = await cleanOrphanProjcache(ctx, state).catch((cause) => ({
-      ok: false,
-      code: 'orphan-sweep-failed',
-      message: cause instanceof Error ? cause.message : String(cause),
-      removed: [],
-      refused: [],
-      count: 0,
-    }))
-    if (result.ok) {
-      if (result.removed.length > 0) {
-        ctx.logger?.info?.(
-          `[${PACKAGE_NAME}] startup sweep removed ${result.removed.length} orphan projection-cache record(s): ${result.removed.map((entry) => entry.id).join(', ')}`,
-        )
-      }
-      return result
-    }
-    if (attempt < attempts - 1) await new Promise((resolve) => setTimeout(resolve, 2000 * (attempt + 1)))
-  }
   return result
 }
 
@@ -1294,19 +1278,6 @@ async function buildDoctorReport(ctx, state) {
       : 'no browser report yet',
   )
 
-  // Orphan projection-cache records: cache rows of Sessions that are gone. They
-  // appear after a restart when the previous process checkpointed a Session that
-  // had been deleted while still held in memory; the startup sweep removes them.
-  let orphans
-  try {
-    const scan = await scanOrphanProjcache(ctx, state)
-    orphans = scan.available
-      ? { available: true, count: scan.count, items: scan.items }
-      : { available: false, count: 0, items: [], reason: scan.reason }
-  } catch (cause) {
-    orphans = { available: false, count: 0, items: [], reason: cause instanceof Error ? cause.message : String(cause) }
-  }
-
   const required = checks.filter((entry) => entry.level === 'required')
   return {
     plugin: PACKAGE_NAME,
@@ -1316,8 +1287,6 @@ async function buildDoctorReport(ctx, state) {
     sessionsRoots: state.sessionsRoots,
     clientStatus: clientStatus ?? null,
     lastDelete: state.lastDelete ?? null,
-    orphans,
-    lastOrphanCleanup: state.lastOrphanCleanup ?? null,
     ok: required.every((entry) => entry.ok),
     requiredFailures: required.filter((entry) => !entry.ok).map((entry) => entry.id),
     checks,
@@ -1755,6 +1724,33 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
     removed.extras = removedExtras
   }
 
+  // ---- 4d. orphan projection-cache records (opt-in, top level only) ------
+  // Cache rows of Sessions that are already gone: DSH checkpoints a deleted but
+  // still-in-memory Session one last time on shutdown (session/disposed -> write).
+  // The dialog shows this as a checkbox only when /scope found some.
+  if (depth === 0 && options?.scope?.orphans === true) {
+    const sweep = await cleanOrphanProjcache(ctx, state).catch((cause) => ({
+      ok: false,
+      message: cause instanceof Error ? cause.message : String(cause),
+      removed: [],
+      refused: [],
+      bytes: 0,
+    }))
+    if (sweep.ok) {
+      removed.orphans = {
+        count: sweep.removed.length,
+        removed: sweep.removed,
+        refused: sweep.refused,
+        bytes: sweep.bytes,
+      }
+      if (sweep.refused.length > 0) {
+        warnings.push(`${sweep.refused.length} orphan projection-cache record(s) could not be removed`)
+      }
+    } else {
+      warnings.push(`orphan projection-cache cleanup was unavailable: ${sweep.message}`)
+    }
+  }
+
   } catch (cause) {
     // Undo the best-effort gate so a failed deletion changes nothing observable.
     if (archivedGate) {
@@ -2005,30 +2001,8 @@ function registerRoutes(ctx, state) {
         ),
     )
 
-    guard(
-      'orphans/clean',
-      () =>
-        ctx.effect(() =>
-          webServer.register({
-            kind: 'exact',
-            path: `${ROUTE_PREFIX}/orphans/clean`,
-            auth: routeAuth,
-            handler: (request, response) =>
-              respond(response, async () => {
-                const header = safeGet(() => request.headers?.[REQUIRED_HEADER], undefined)
-                if (typeof header !== 'string' || header.length === 0) {
-                  throw codedError('forbidden', `missing ${REQUIRED_HEADER} header`)
-                }
-                const result = await cleanOrphanProjcache(ctx, state)
-                if (!result.ok) throw codedError(result.code, result.message)
-                return result
-              }),
-          }),
-        ),
-    )
-
     ctx.logger?.info?.(
-      `[${PACKAGE_NAME}] routes ready: GET ${ROUTE_PREFIX}/doctor, POST ${ROUTE_PREFIX}/delete, POST ${ROUTE_PREFIX}/scope, POST ${ROUTE_PREFIX}/client-status, POST ${ROUTE_PREFIX}/orphans/clean`,
+      `[${PACKAGE_NAME}] routes ready: GET ${ROUTE_PREFIX}/doctor, POST ${ROUTE_PREFIX}/delete, POST ${ROUTE_PREFIX}/scope, POST ${ROUTE_PREFIX}/client-status`,
     )
   })
 }
@@ -2110,7 +2084,6 @@ function apply(ctx) {
         ctx.logger?.info?.(`[${PACKAGE_NAME}] ${VERSION} ready (dshHome=${dshHome})`)
       }
     })
-    .then(() => sweepOrphanProjcache(ctx, state))
     .catch((cause) => {
       ctx.logger?.warn?.(`[${PACKAGE_NAME}] startup self-check failed: ${String(cause)}`)
     })

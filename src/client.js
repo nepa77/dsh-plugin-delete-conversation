@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '0.3.5'
+    var VERSION = '0.3.6'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -288,6 +288,10 @@ window.__ModuleLoader__.load({
           },
           scopeOtherEmpty: '没有其他残留',
           scopeOtherNote: '只删除未被其它会话引用的附件；子会话会连同它自己的数据一起删除',
+          scopeOrphans: '孤儿缓存',
+          scopeOrphansDetail: function (count, bytes) {
+            return count + ' 条' + (bytes ? '（' + bytes + '）' : '') + ' · 已删除会话残留的投影缓存记录'
+          },
           scopeError: '读取删除范围失败：',
           scopeOneShot: '会话数据必删；未勾选的范围会留在磁盘上，之后需要手动删除（本会话删除后无法再通过本插件处理）',
           blockedNoCwd: '该会话没有记录工作目录',
@@ -364,6 +368,10 @@ window.__ModuleLoader__.load({
         },
         scopeOtherEmpty: 'No other leftovers',
         scopeOtherNote: 'Only attachment objects no other session references are removed; subagent sessions are deleted with their own data',
+        scopeOrphans: 'Orphan caches',
+        scopeOrphansDetail: function (count, bytes) {
+          return count + (bytes ? ' (' + bytes + ')' : '') + ' · projection-cache records left by deleted sessions'
+        },
         scopeError: 'Could not read the delete scope: ',
         scopeOneShot: 'Session data is always deleted; unchecked scopes stay on disk and must be removed manually afterwards (this plugin cannot reach them once the session is gone)',
         blockedNoCwd: 'This session records no working directory',
@@ -501,6 +509,7 @@ window.__ModuleLoader__.load({
                 workingDirectory: false,
                 producedGroups: { deliverable: false, process: false },
                 extras: false,
+                orphans: false,
               },
               choice,
               patch,
@@ -822,6 +831,55 @@ window.__ModuleLoader__.load({
           ),
         )
 
+        // 5. orphan projection-cache records: cache rows of Sessions that are already
+        // gone (DSH checkpoints a deleted-but-still-in-memory Session one last time
+        // when the process shuts down). Shown only when /scope found some; optional.
+        var orphanInfo = scope !== null && typeof scope === 'object' ? scope.orphans : null
+        var orphanCount =
+          orphanInfo !== null && orphanInfo !== undefined && orphanInfo.available !== false
+            ? Number(orphanInfo.count) || 0
+            : 0
+        var orphanBytes =
+          orphanInfo !== null && orphanInfo !== undefined && typeof orphanInfo.bytes === 'number' ? orphanInfo.bytes : 0
+        var withOrphans = orphanCount > 0 && choice.orphans === true
+        if (orphanCount > 0) {
+          rows.push(
+            React.createElement(
+              'label',
+              {
+                key: 'orphans',
+                style: {
+                  display: 'flex',
+                  gap: '8px',
+                  alignItems: 'flex-start',
+                  padding: '4px 0',
+                  cursor: busy ? 'not-allowed' : 'pointer',
+                },
+              },
+              [
+                React.createElement('input', {
+                  key: 'box',
+                  type: 'checkbox',
+                  checked: withOrphans,
+                  disabled: busy,
+                  onChange: function () {
+                    set({ orphans: !withOrphans })
+                  },
+                  style: { marginTop: '2px' },
+                }),
+                React.createElement('span', { key: 'copy', style: { display: 'block', fontSize: '13px', lineHeight: '20px', flex: 1 } }, [
+                  React.createElement('span', { key: 'label' }, text.scopeOrphans),
+                  React.createElement(
+                    'span',
+                    { key: 'detail', style: { display: 'block', fontSize: '11px', lineHeight: '16px', opacity: 0.75 } },
+                    text.scopeOrphansDetail(orphanCount, formatBytes(orphanBytes)),
+                  ),
+                ]),
+              ],
+            ),
+          )
+        }
+
         var scopeSection = React.createElement('div',
           { key: 'scope', style: { marginTop: '10px' } },
           [
@@ -1140,7 +1198,7 @@ window.__ModuleLoader__.load({
       var scope = createSource(null)
       var scopeLoading = createSource(false)
       var scopeError = createSource('')
-      var choice = createSource({ workingDirectory: false, producedFiles: false })
+      var choice = createSource({ workingDirectory: false, producedFiles: false, orphans: false })
       var sources = {
         pending: pending,
         status: status,
@@ -1226,6 +1284,7 @@ window.__ModuleLoader__.load({
             producedFiles: wantsFiles,
             producedGroups: wantsFiles ? wanted : undefined,
             extras: Boolean(selected && selected.extras),
+            orphans: Boolean(selected && selected.orphans),
           },
         }).then(function (result) {
           if (result.payload && result.payload.ok) {
@@ -1260,7 +1319,7 @@ window.__ModuleLoader__.load({
         if (dialogReady.value) {
           status.set('idle')
           message.set('')
-          choice.set({ workingDirectory: false, producedGroups: { deliverable: false, process: false }, extras: false })
+          choice.set({ workingDirectory: false, producedGroups: { deliverable: false, process: false }, extras: false, orphans: false })
           pending.set(request)
           loadScope(sessionId)
           return

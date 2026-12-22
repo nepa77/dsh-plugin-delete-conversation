@@ -132,15 +132,19 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 
 删一个当时还在内存里的会话（`lastDelete.removed.stillInMemory === true`）后，DSH 关闭时会对那个 Session 做最后一次投影缓存 checkpoint —— `dsh-session-projection-cache` 的 `session/disposed` 监听器无条件 `flushSoft(session,'detach') → write → put`。于是**重启后** `session_projcache` 里又出现这条记录（没有日志目录、不在工作区 `sessionIds`、不在归档/置顶）。它只是一条几 KB 的缓存，不计入「共用 N 个会话」，也不会出现在会话列表里。
 
-插件在 `src/index.js` 里自带检测与清理：
+**没有自动清理，也不在 doctor 里**——它是删除会话确认框里的一个**可勾选行**（默认不勾）：
 
-| 函数 | 作用 |
+1. `buildScopeReport()`（`POST /scope`）多返回 `orphans: {available, count, bytes, items:[{id,title,cwd,bytes}]}`。
+2. `src/client.js` 的确认框在「其他」下面、`orphanCount > 0` 时 push 一行 `<label>`：`孤儿缓存` + `N 条（X）· 已删除会话残留的投影缓存记录`；勾选位是 `choice.orphans`（默认 `false`，`set()` 默认 patch 里也带上它）。
+3. `runDelete()` 的 `scope` 带 `orphans: Boolean(selected && selected.orphans)`；`deleteConversation()` 的 4d 段只在 `depth === 0 && options.scope.orphans === true` 时调用 `cleanOrphanProjcache()`，结果写进 `removed.orphans = {count, removed, refused, bytes}`。
+
+| 函数（`src/index.js`） | 作用 |
 |---|---|
-| `scanOrphanProjcache(ctx, state)` | 枚举 projcache 记录（域表 `table.entries()`，没有就用 `<dshHome>/storages/session_projcache/sessions/*.json`）；**真实会话** = `sessionPersistence.list()` 的 id ∪ 日志目录 id；**引用** = 所有工作区 `sessionIds` ∪ `archivedSessionIds` ∪ `pinnedSessionIds`。三者都不在 → 孤儿 `{id,title,cwd,bytes}`。枚举不了真实会话或读不到工作区引用 → `available:false`，**不删任何东西** |
-| `cleanOrphanProjcache(ctx, state)` | 对扫出的孤儿 `table.delete(id)`（无表时 `fs.rm` 那个 json）；结果写入 `state.lastOrphanCleanup` |
-| `sweepOrphanProjcache(ctx, state)` | `apply()` 里 startup 自检之后自动跑一次（不可用就 2s / 4s 重试，最多 3 次），日志里会有一行 `startup sweep removed N orphan projection-cache record(s): …` |
+| `scanOrphanProjcache(ctx, state)` | 枚举 projcache 记录（域表 `table.entries()`，没有就用 `<dshHome>/storages/session_projcache/sessions/*.json`）；**真实会话** = `sessionPersistence.list()` 的 id ∪ 日志目录 id；**引用** = 所有工作区 `sessionIds` ∪ `archivedSessionIds` ∪ `pinnedSessionIds`。三者都不在 → 孤儿 `{id,title,cwd,bytes}`。枚举不了真实会话或读不到工作区引用 → `available:false`，**不删任何东西、确认框也不显示这一行** |
+| `cleanOrphanProjcache(ctx, state)` | 对扫出的孤儿 `table.delete(id)`（无表时 `fs.rm` 那个 json）；返回 `{at, ok, removed, refused, bytes, count}` |
+| `collectSessionDirIds()`、`listProjcacheRecords()` | 上面两个用到的扫描原语 |
 
-对外可见处：doctor 多了 `orphans: {available,count,items}` 与 `lastOrphanCleanup`；新路由 **`POST <prefix>/orphans/clean`**（`auth: routeAuth`，要自定义头）返回 `{ok,count,removed,refused,bytes,at}`。这三个函数也 `exports` 出去了，测试直接调。
+`scanOrphanProjcache` / `cleanOrphanProjcache` 也 `exports` 出去了，测试直接调。
 
 ## 改动点
 
@@ -154,8 +158,8 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 | `src/index.js` | `readSessionEvents()`、`extractProducedFiles()`、`resolveProducedFiles()` | 从会话事件里找产出文件 |
 | `src/index.js` | `buildDoctorReport()` | 依赖面清单；**新增依赖面必须同时加进这里** |
 | `src/index.js` | `resolveSessionsRoots()`、`findSessionDirs()` | 日志根目录候选与定位 |
-| `src/index.js` | `registerRoutes()` | 五个 HTTP 路由（doctor / delete / scope / client-status / orphans/clean）与请求头守卫 |
-| `src/index.js` | `scanOrphanProjcache()`、`cleanOrphanProjcache()`、`sweepOrphanProjcache()`、`collectSessionDirIds()`、`listProjcacheRecords()` | 孤儿 projcache 的检测、清理与启动时自清（见上） |
+| `src/index.js` | `registerRoutes()` | 四个 HTTP 路由（doctor / delete / scope / client-status）与请求头守卫 |
+| `src/index.js` | `scanOrphanProjcache()`、`cleanOrphanProjcache()`、`collectSessionDirIds()`、`listProjcacheRecords()` | 孤儿 projcache 的检测、清理（确认框里勾选 `scope.orphans` 时执行；见上） |
 | `src/index.js` | `VERSION`、`ADAPTED_FOR` | 版本与适配基准 |
 | `src/client.js` | `activateDataPath()` | 0.2.2+ 的右键菜单动作、图标槽位、确认框注册 |
 | `src/client.js` | `makeConfirmDialog()`、`blockedText()`、`formatBytes()`、`createSource()` | 确认框、范围复选框与它的状态源 |

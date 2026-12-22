@@ -194,12 +194,16 @@ curl.exe -s http://127.0.0.1:<端口>/dsh-plugin-delete-conversation/doctor
 
 删一个当时还在 DSH 内存里的会话（删除结果里 `stillInMemory: true`），DSH 关闭时会对它做最后一次投影缓存 checkpoint（`session/disposed` → `write` → `put`），于是**重启之后**这条 `session_projcache` 记录又回来了。它没有日志目录、不在任何工作区的 `sessionIds` 里、也不在归档/置顶集合里——不影响会话列表与「共用 N 个会话」的计数，只是一条几 KB 的缓存记录。
 
-插件会处理它：
+**确认框里的那一行**：`/scope` 会顺带扫一遍（返回 `orphans: { available, count, bytes, items }`），有孤儿时确认框在「其他」下面多出一行：
 
-- **启动时自动扫一次**：找到这种孤儿记录就删掉；这次的结果留在 doctor 的 `lastOrphanCleanup` 里（`removed` / `refused` / `bytes`）。
-- **doctor 里报告**：`orphans: { available, count, items: [{ id, title, cwd, bytes }] }`；`available: false` 表示这次没能确认（例如 `sessionPersistence.list()` 还没就绪），此时什么都不会删。
-- **手动清理**：`POST /dsh-plugin-delete-conversation/orphans/clean`（带同样的自定义请求头）→ `{ ok, count, removed, refused, bytes, at }`。
-- **判定条件**（三条都满足才算孤儿）：没有日志目录；不在 `sessionPersistence.list()` 的会话里；不被任何工作区的 `sessionIds` / `archivedSessionIds` / `pinnedSessionIds` 引用。枚举不了真实会话或读不到工作区引用时**拒绝清理**，不做猜测。
+```
+☐ 孤儿缓存
+  2 条（14.2 KB）· 已删除会话残留的投影缓存记录
+```
+
+**可勾选**（默认不勾，处理由你决定）。勾上并确认后，删除请求带上 `scope.orphans: true`，宿主在删完本会话后把这些孤儿记录一并删掉；结果在删除返回的 `removed.orphans`（`count` / `removed` / `refused` / `bytes`）里。不勾就不动它们。没有孤儿时这一行不出现。
+
+判定（三条都满足才算孤儿）：没有日志目录；不在 `sessionPersistence.list()` 的会话里；不被任何工作区的 `sessionIds` / `archivedSessionIds` / `pinnedSessionIds` 引用。枚举不了真实会话或读不到工作区引用时 `available:false`——确认框不显示这一行，宿主也拒绝清理。
 
 ### 证明删干净了
 
@@ -249,7 +253,7 @@ Harness 升级之后：
 
 ## 两半之间怎么通信
 
-宿主半边在 `ctx.get('webServer')` 上注册路由（`GET …/doctor`、`POST …/delete`、`POST …/scope`、`POST …/client-status`、`POST …/orphans/clean`），浏览器半边用同源 `fetch` 调用（`orphans/clean` 只供脚本/手动调用）。这里没有使用 Harness 自带的 `ctx.remote`，因为它需要生成的 Typert 产物，而本插件刻意不带构建步骤。请求必须带自定义请求头，理由见"安全设计"。
+宿主半边在 `ctx.get('webServer')` 上注册路由（`GET …/doctor`、`POST …/delete`、`POST …/scope`、`POST …/client-status`），浏览器半边用同源 `fetch` 调用。这里没有使用 Harness 自带的 `ctx.remote`，因为它需要生成的 Typert 产物，而本插件刻意不带构建步骤。请求必须带自定义请求头，理由见"安全设计"。
 
 菜单与确认框也不是自绘的：动作注册进 Harness 的右键菜单服务，确认框注册进 `shell.overlay` 并用 Harness 的 `Modal` / `Button` 渲染，因此外观、键盘操作与焦点返回都和内置动作一致。
 
