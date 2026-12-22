@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '0.3.2'
+    var VERSION = '0.3.3'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -374,9 +374,18 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /**
+     * Inject the stylesheet, and REFRESH it when this bundle is hot-reloaded: the
+     * old tag survives a module reload, so returning early on an existing tag left
+     * freshly added rules (the dialog scroll cap) out of the page.
+     */
     function ensureStyles() {
       if (typeof document === 'undefined' || !document.head) return
-      if (document.querySelector('style[data-plugin-css=' + JSON.stringify(STYLE_ID) + ']') !== null) return
+      var existing = document.querySelector('style[data-plugin-css=' + JSON.stringify(STYLE_ID) + ']')
+      if (existing !== null) {
+        if (existing.textContent !== CSS) existing.textContent = CSS
+        return
+      }
       var tag = document.createElement('style')
       tag.dataset.plugin = 'dsh-plugin-delete-conversation'
       tag.dataset.pluginCss = STYLE_ID
@@ -852,7 +861,19 @@ window.__ModuleLoader__.load({
           // description and footer stay put while this scrolls.
           var scrollBody = React.createElement(
             'div',
-            { key: 'scroll', className: 'dsh-delete-conversation-scroll' },
+            {
+              key: 'scroll',
+              className: 'dsh-delete-conversation-scroll',
+              // Inline as well as via the stylesheet: a stale <style> tag (hot reload)
+              // must not be able to disable the cap that keeps the footer visible.
+              style: {
+                overflowY: 'auto',
+                overflowX: 'hidden',
+                overscrollBehavior: 'contain',
+                maxHeight: 'calc(100vh - 280px)',
+                paddingRight: '2px',
+              },
+            },
             body,
           )
           return React.createElement(
