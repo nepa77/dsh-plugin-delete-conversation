@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '0.3.1'
+    var VERSION = '0.3.2'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -257,6 +257,9 @@ window.__ModuleLoader__.load({
             return '本会话文件 ' + total + ' 个（独占 ' + exclusive + ' · 共用 ' + shared + '）'
           },
           scopeWorkdirHint: '整目录删除已禁用；请用「过程文件 / 成果」只删本会话的文件',
+          scopeSharedList: function (count) {
+            return '查看是哪些会话（' + count + '）'
+          },
           scopeProducedNote: '被其它会话引用的文件会保留',
           scopeDeliverables: '成果',
           scopeProcess: '过程文件',
@@ -332,6 +335,9 @@ window.__ModuleLoader__.load({
           return 'This session owns ' + total + ' file(s): ' + exclusive + ' exclusive, ' + shared + ' shared'
         },
         scopeWorkdirHint: 'Deleting the whole directory is disabled; use the file groups to remove only this session’s files',
+        scopeSharedList: function (count) {
+          return 'Show the sessions (' + count + ')'
+        },
         scopeProducedNote: 'Files another session references are kept',
         scopeDeliverables: 'Deliverables',
         scopeProcess: 'Working files',
@@ -585,6 +591,43 @@ window.__ModuleLoader__.load({
             ],
           ),
         )
+        // A (collapsed): the full list of sessions that share this directory. It
+        // stays folded so a workspace with dozens of sessions does not stretch the
+        // dialog; expanding shows the session ids (the same list is in /scope JSON).
+        var otherSessions =
+          blocked !== null && blocked !== undefined && blocked.code === 'shared' && Array.isArray(blocked.otherSessions)
+            ? blocked.otherSessions
+            : []
+        if (otherSessions.length > 0) {
+          rows.push(
+            React.createElement(
+              'details',
+              { key: 'workdir-shared', style: { margin: '0 0 4px 22px', fontSize: '11px', lineHeight: '16px' } },
+              [
+                React.createElement(
+                  'summary',
+                  { key: 'summary', style: { cursor: 'pointer', opacity: 0.75 } },
+                  text.scopeSharedList(otherSessions.length),
+                ),
+                React.createElement(
+                  'div',
+                  { key: 'list', style: { marginTop: '2px', opacity: 0.7, userSelect: 'text' } },
+                  otherSessions
+                    .map(function (entry) {
+                      return entry && typeof entry.id === 'string'
+                        ? React.createElement(
+                            'div',
+                            { key: entry.id, style: { wordBreak: 'break-all' } },
+                            entry.id,
+                          )
+                        : null
+                    })
+                    .filter(Boolean),
+                ),
+              ],
+            ),
+          )
+        }
         // 3. produced files: one parent row with two group rows beneath it.
         //    Checking the parent selects both groups; each group selects all of its
         //    files. The Host re-derives the list and drops anything another Session
