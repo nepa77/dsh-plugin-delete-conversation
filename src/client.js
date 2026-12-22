@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '0.3.3'
+    var VERSION = '0.3.4'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -95,7 +95,14 @@ window.__ModuleLoader__.load({
       // growth with max-height: 100%"). Cap the dialog, and let OUR content column
       // scroll so the product's footer (取消 / 删除) always stays in the viewport.
       '.dsh-delete-conversation-dialog{max-height:100%}' +
-      '.dsh-delete-conversation-scroll{overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;max-height:calc(100vh - 280px);padding-right:2px}' +
+      // Let the flex column actually shrink: dialog (max-height:100%, overflow hidden)
+      // → .content (our contentClassName, min-height:0) → the Modal .body holding our
+      // scroll column (min-height:0 + overflow hidden, matched with :has) → scroll.
+      // Without these the content is taller than the capped dialog and the footer
+      // is clipped away (overflow:hidden), which is exactly what happened at 0.3.3.
+      '.dsh-delete-conversation-content{min-height:0}' +
+      '.dsh-delete-conversation-content > div:has(> .dsh-delete-conversation-scroll){min-height:0;overflow:hidden;flex:0 1 auto}' +
+      '.dsh-delete-conversation-scroll{overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;max-height:calc(100vh - 280px);min-height:0;flex:1 1 auto;padding-right:2px}' +
       // the self-rendered fallback dialog: one card, cap it and scroll inside it.
       '.dsh-delete-conversation-card{max-height:calc(100vh - 32px);overflow-y:auto}'
 
@@ -871,6 +878,8 @@ window.__ModuleLoader__.load({
                 overflowX: 'hidden',
                 overscrollBehavior: 'contain',
                 maxHeight: 'calc(100vh - 280px)',
+                minHeight: 0,
+                flex: '1 1 auto',
                 paddingRight: '2px',
               },
             },
@@ -885,6 +894,7 @@ window.__ModuleLoader__.load({
               title: text.confirmTitle,
               description: text.confirmDescription(request.displayTitle),
               className: 'dsh-delete-conversation-dialog',
+              contentClassName: 'dsh-delete-conversation-content',
               footer: React.createElement('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end' } }, [
                 React.createElement(
                   Button,

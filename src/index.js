@@ -51,7 +51,7 @@ const path = require('node:path')
 
 const PACKAGE_NAME = 'dsh-plugin-delete-conversation'
 const ROUTE_PREFIX = '/dsh-plugin-delete-conversation'
-const VERSION = '0.3.3'
+const VERSION = '0.3.4'
 const ADAPTED_FOR = 'DSH 0.3.0-rc.4 (desktop profile)'
 /**
  * A custom header cannot be set by a cross-origin page without a CORS preflight,
