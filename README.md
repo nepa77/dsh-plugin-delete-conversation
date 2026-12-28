@@ -232,6 +232,55 @@ node test/delete-conversation.test.mjs
 
 零依赖，用一个假的 Harness 组合验证算法与顺序保证：先停后删、停不下来绝不删、日志删不掉绝不动列表、缺依赖面即拒绝、伪造的会话 id 不动数据、没有 registry 接口时的存储域兜底。
 
+## 与官方 `deleteSession` 的区别（Harness 0.4.0 起）
+
+Harness **0.4.0-rc.1** 新增了 `ctx.workspaceRegistry.deleteSession(sessionId)` —— 一个**仅 Host 服务层**的官方永久删除 API（没有界面入口，`workspaceController` 的 Remote 里也没有它）。本插件**没有**改用它，仍走自带的删除流程。两者的区别：
+
+### 1. 入口与形态
+
+| | 本插件 | 官方 `deleteSession` |
+|---|---|---|
+| 入口 | 右键菜单「删除会话」→ 确认框（可选范围）→ `POST /delete` | 仅 `ctx.workspaceRegistry.deleteSession(id)`；无 UI、无 Remote |
+| 返回 | `{ok, removed:{…}, warnings}` | `Promise<SessionId[]>`（被删的 id，根在前）；失败抛 typed error |
+| 资格检查 | 未知 id 也能跑（只告警） | 根必须存在（`WorkspaceUnknownSessionError`）；不能是「创作者还在的 subagent」（`WorkspaceSessionDeleteOriginError`）；后端 `capabilities().delete` 必须为 true（SQLite 会 `WorkspaceSessionDeleteUnsupportedError`） |
+
+### 2. 删什么
+
+| 对象 | 本插件 | 官方 `deleteSession` |
+|---|---|---|
+| 根会话日志 | ✅ 自己 `fs.rm` 日志目录 | ✅ `reservation.delete()` |
+| 投影缓存 `session_projcache` | ✅（域表 / 文件回落） | ❌ 不碰（会变孤儿） |
+| 工作区归属 `sessionIds` | ✅ `detachSession` | ✅ |
+| 归档 / 置顶集合 | ✅ `unarchiveSession` / `unpinSession` | ✅ |
+| **subagent 子会话** | ⚠️ 只有勾「其他」才删（递归；只认 `origin==='subagent'` 且 `isSeeded!==true`） | ✅ **总是删**（删除集合的一部分） |
+| **side 会话** | ❌ 完全不碰 | ✅ **总是删** |
+| fork / rewind 子会话 | ❌ 不碰 | ❌ 不碰（删除集合只沿 `subagent`、`side` 的 `parentSession` 走） |
+| 工作目录 | 可选（先 rename 成 `.dsh-deleting-*` → 删会话数据 → 再 `rm`；共享时禁用） | ❌ 不碰 |
+| 产出文件（过程文件 / 成果） | 可选（只删本会话独占的） | ❌ 不碰 |
+| 附件对象 | 可选（跨会话引用计数保护） | ❌ 不碰 |
+| 定时任务 | 可选（记录里提到该会话 id 的） | ❌ 不碰 |
+| 孤儿 projcache | 可选勾选 | ❌ 不碰 |
+
+### 3. 怎么停、怎么保证安全
+
+| | 本插件 | 官方 `deleteSession` |
+|---|---|---|
+| 停活方式 | 先 `archiveSession(id,{stopActivity:true})`：**先写归档闸门**（`archivedSessionIds`），再发 `workspace/session-stop` | 直接发 `workspace/session-stop {sessionIds: 整个集合}`；**不写归档** |
+| 等多久 | 自己轮询 `workspace/session-activity` 最多 **5 秒**；还在动 → `session-still-running`，**一个字节都没删** | 等 stop 的 listener 完成，最多 `deleteReleaseTimeoutMs`（默认 **3000**）；超时 → `WorkspaceSessionReleaseTimeoutError`，**没改任何状态** |
+| 内存里的 Agent | ❌ 停不了（无公共 API）→ `stillInMemory:true`，要重启才消失；之后可能回写一条幽灵 projcache | ✅ stop 的 listener 会把 live Agent **drain + dispose**（释放 handle）→ 内存里也没了 |
+| 写锁 | ❌ 没有：直接删文件 | ✅ 每个成员 `sessionPersistence.reserveDeletion(id)` 拿跨进程写锁；被别处持有 → `SessionAlreadyOwnedError` |
+| 串行 | 一次 HTTP 请求内完成，归属写入走 registry 自己的队列 | 删除互相串行（`deletionTail`），不占 registry 写队列 |
+| 失败回滚 | 日志删不掉 → 中止、撤销归档闸门、把改名的工作目录改回；已删的部分无法回滚 | 后代先删，失败时根还在可重试；已消失的成员仍会从 registry 清掉并发公告；`WorkspaceSessionDeleteFailedError.remainingSessionIds` 列幸存者 |
+| 通知 | `ctx.emit('api-session/removed', id)` | 改 registry 状态 + `ctx.parallel('workspace/session-deleted', {sessionIds})` |
+| 归档前置的副作用 | 顺带走 archive 的清理（如干净 worktree 回收） | 不 archive，也就没有 archive 的那套副作用 |
+
+### 4. 一句话
+
+- **官方**：一条「整棵会话树」的正规永久删除——停（释放内存）→ 锁 → 删历史 → 清归属 → 公告，很稳；但只做「会话数据」这一层，subagent 与 side 会话无条件一起走，其它（目录 / 产出 / 附件 / 定时任务 / projcache）一概不管。
+- **本插件**：选择多（目录、产出文件、附件、定时任务、孤儿缓存、**子会话可选**），有确认框，会做跨会话共享保护；但「停」只是请求、不释放内存，没有写锁，删完可能留 `stillInMemory`。
+
+官方还新增了 `sessionPersistence.capabilities()`（`{delete: boolean}`）与 `sessionPersistence.reserveDeletion(id)`；本插件当前也不调用它们。以上都记在 `compat/expected-surface.json` 的 seams 里（标为 `NOT used yet`）。
+
 ## 兼容性与适配
 
 Harness 的插件接口不承诺长期稳定，本插件针对这一点设计：
