@@ -7,7 +7,7 @@ description: 当「删除会话」插件的菜单行不工作、消失或报错�
 
 Harness 的插件接口不承诺长期稳定，而本插件必须触碰一些 Harness 没有当作公开 API 的内部能力（会话持久化的磁盘布局、工作区存储域、会话停止路径）。因此它按"随时可以重新适配"来设计：宿主半边不导入任何 `@deepseek-ai/*` 包，所有能力都用 `ctx.get(名称)` 取用并做能力检测；也不声明 `@deepseek-ai/dsh-*` 的 peer 依赖，升级不会因为版本门被拒绝加载。
 
-**版本 0.3.0。** 本插件不与其他 bundle 共享代码，所以 Harness 升级只会影响 `compat/expected-surface.json` 里列出的那些接口面。
+**版本 0.4.0。** 本插件不与其他 bundle 共享代码，所以 Harness 升级只会影响 `compat/expected-surface.json` 里列出的那些接口面。
 
 ## 收到问题报告时的第一步
 
@@ -42,8 +42,9 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 
 | 依赖面 | 期望 | 失效时怎么办 |
 |---|---|---|
-| `ctx.get('storageDomain').get('workspace')` | 域 `workspace` v2，`single` 布局；`table('workspaces')` 的记录是 `{path,title,sessionIds,createdAt,updatedAt}`；`global` 是 `{initialized,defaultWorkspaceId,workspaceIds,archivedSessionIds,pinnedSessionIds,pendingMutation?}` | 域/表改名或版本被拒：删除会以 `workspace-domain-unavailable` 中止（什么都不动）。按实时契约改域名、表名与字段名 |
-| `workspaceRegistry.archiveSession(id, {stopActivity:true})` | 先写归档闸门，再发 `workspace/session-stop`；这个顺序是安全性的来源 | 方法改名或消失：必须保留"先写闸门、再停止"的顺序。若只能自己发事件，payload 是 `{sessionId}`，用 `ctx.parallel` 派发 |
+| `ctx.get('storageDomain').get('workspace')` | **0.4.0 起域 `workspace` v3**（此前 v2），`single` 布局；`table('workspaces')` 的记录是 `{title, defaultEnvironmentId, sessionIds, createdAt, updatedAt}`（v2 的 `path` 移到了新的 `environments` 表，`Workspace.path` / `status()` 已删；成员归属不再取决于 cwd）；`global` 仍是 `{initialized,defaultWorkspaceId,workspaceIds,archivedSessionIds,pinnedSessionIds,pendingMutation?}` | 域/表改名或版本被拒：删除会以 `workspace-domain-unavailable` 中止（什么都不动）。按实时契约改域名、表名与字段名；v3 下别去读记录的 `path` |
+| `workspaceRegistry.archiveSession(id, {stopActivity:true})` | 先写归档闸门，再发 `workspace/session-stop`；这个顺序是安全性的来源。**0.4.0 起 `workspace/session-stop` 的 payload 是 `{sessionIds: [...]}`**（此前 `{sessionId}`），`archiveSession` 自己派发单元素列表 | 方法改名或消失：必须保留"先写闸门、再停止"的顺序。若只能自己发事件，payload 用 `{sessionIds: [id]}`，用 `ctx.parallel` 派发 |
+| `workspaceRegistry.deleteSession(id)`（0.4.0 新增，**插件暂未使用**） | 官方永久删除：根 + subagent/side 后代（fork、rewind 不算）；`workspace/session-stop {sessionIds}` → 等 `deleteReleaseTimeoutMs`（默认 3000）→ 逐成员 `sessionPersistence.reserveDeletion(id)` 拿写锁 → 后代先删 → 清 header 索引 / 归属 / 归档置顶 → 发 `workspace/session-deleted {sessionIds}`。不碰 `session_projcache` | 采用它的话子会话/side 会无条件被删（和现在「其他」里子会话可选不同）；当前流程仍走自有的 archive 闸门 + 轮询 + `fs.rm`。`sessionPersistence.capabilities()` / `reserveDeletion()` 也是 0.4.0 起可见 |
 | `workspaceRegistry.list()` → `Workspace.detachSession(id)` | 唯一会从 `sessionIds` 里移除会话的官方写入路径 | 消失时自动退化为直接写 `workspaces` 表（保留所有未修改字段） |
 | `workspaceRegistry.unarchiveSession` / `unpinSession` | 清理归档/置顶归属，走 registry 自己的串行写链 | 消失时退化为直接写域 global，并等 `pendingMutation` 结束 |
 | `ctx.get('sessions').get(id)`、`ctx.get('agents').get(id)` | `sessions.get` 判断会话是否存活。**0.3.0 起 `Agent` 只有 `{ id }`，没有 `status`**——判断"回合是否仍在运行"要问 `ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))`：返回 `SessionActivity[]`（`turn` / jobs / subagents / schedules），非空即仍在活动；`archiveSession(..., {stopActivity:true})` 之后照旧最多轮询 5 秒等它变空。旧的 `agent.status === 'running'` 只作为老版本回退 | 两个都缺失时无法判断运行状态，不要盲删；`waterfall` 缺失时退回旧 status 字段 |
@@ -70,7 +71,21 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 | bundle 加载约定 | 一个 classic script 只注册工厂：`window.__ModuleLoader__.load({ id, factory })`，工厂返回 `{ apply, inject }`，并且只能 `require()` 平台基线模块 | 约定变化时菜单动作与回退行都不会出现——先用 `Slots.listSubTree` 与 `contextMenus` 的注册情况确认，再改 `src/client.js` 的包装层，或改为真正的构建产物 |
 | 主题变量 | `--dsw-alias-state-error-primary`、`--dsw-alias-interactive-bg-hover-danger`、`--dsw-alias-label-caption` | 都带字面量兜底，改名只影响颜色；用 client `Theme.listTokens` 核对新名字 |
 
-## 最近一次适配的记录（0.2.2-rc.5 → 0.3.0-rc.4）
+## 最近一次适配的记录（0.3.0-rc.4 → 0.4.0-rc.1）
+
+`plugin_manager list_version_exemptions` → `0.4.0-rc.1`。doctor 直接 200 全绿、`verify-live.ps1` ALL CHECKS PASSED —— **这次没有需要改代码的破坏**，只更新了 compat 记录、本手册与版本号。把升级指南 `v0.3.0-rc.4` → `v0.4.0-alpha.3` 之间的条目过了一遍，命中如下（详版见 `compat/expected-surface.json` 的 `lastUpgradeDiff`）：
+
+| 变化 | 影响 | 处理 |
+|---|---|---|
+| `workspace` 域升到 **v3**：记录变成 `{title, defaultEnvironmentId, sessionIds, createdAt, updatedAt}`，`path` 移到新的 `environments` 表；`Workspace.path` / `status()` 删除；成员归属不再取决于 cwd | 无——插件只从记录里读 `sessionIds`（`isWorkspaceRecord` 也只看它），归属操作用 `Workspace.detachSession` / `unarchiveSession` / `unpinSession`（都在）；回落写表是 `{...record}` 展开，`defaultEnvironmentId` 不会丢 | 不改代码。实测 v2→v3 已自动迁移（6 个 workspace / 6 个 environment），detach 照常 |
+| `schedule` 域升到 **v3**（目标用 `workspaceId` 指工作区） | 无——插件只是在记录 JSON 里 `includes(sessionId)`；本机这个文件还是 v1 且 0 条任务 | 不改 |
+| **新增** `workspaceRegistry.deleteSession(sessionId)`（还有 `sessionPersistence.capabilities()` / `reserveDeletion(id)`） | 官方「永久删除」：根 + subagent/side 后代（fork、rewind 不算）；`workspace/session-stop {sessionIds}` → 等 `deleteReleaseTimeoutMs`（默认 3000）→ 逐成员 `reserveDeletion` 拿写锁 → 后代先删 → 清 header 索引 / 工作区归属 / 归档置顶 → 发 `workspace/session-deleted {sessionIds}`。不碰 `session_projcache` | **暂不采用**：它会无条件连 subagent 和 side 会话一起删，和现在「其他」里子会话可选、side 不动的语义不同。已记进 compat 的 seams（`NOT used yet`），以后要换再利用 |
+| `workspace/session-stop` 的 payload 从 `{sessionId}` 变成 `{sessionIds: [...]}` | 无——插件不直接监听/派发它，只经 `archiveSession(..., {stopActivity:true})` 间接触发（现在内部派发的是列表） | 不改 |
+| 未变 | — | `workspace/session-activity` 仍是 `{sessionId}` waterfall；`sessionPersistence.stat/open/list` 与 `SessionHandle.read(offset,length) → {eventState, events}` 不变；日志仍 `session.v4.jsonl.zstd`；`session_projcache` 仍 v7；`api-session/removed`、`skills.register`、`webServer.register`（auth 策略）、客户端 `contextMenu.icon` + `shell.overlay` 都照旧 |
+
+实测（改版本号之前）：doctor 200 `version=0.3.6` `ok=true`；`/scope` 对当前会话给出 36 个产出文件、27 个附件、3 个子会话、1 条孤儿；`clientStatus` 的 `dataAction/icon/dialog` 均 true。
+
+## 上一次适配的记录（0.2.2-rc.5 → 0.3.0-rc.4）
 
 先跑 `plugin_manager list_version_exemptions` 得到 `0.3.0-rc.4`；doctor 当时返回 **401**（不是 404）就说明路由还在、但被新的鉴权挡住了。把升级指南索引里 `v0.2.2-rc.5` → `v0.3.0-rc.2` 之间的条目全部过一遍，只有两处命中：
 
@@ -120,7 +135,7 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 | 产出文件 | `sessionPersistence.open(id,'read')` 的事件流 | 只取"写文件类工具调用"的参数路径 + `file`/`image` 块的 `attachment.name` 对上工作目录里真实存在的文件；按 `group: 'deliverable'`（`present`/附件卡片）与 `'process'`（其它写入工具）分两组，**界面只显示这两行**，勾一行等于全选该组；宿主按 `scope.producedGroups` 过滤，并且只用"自己重新推导出的清单"做交集（`scope.producedPaths` 亦可逐路径收窄，伪造路径无效）；**再查一遍其它会话的日志**，被写过/读过的一律保留。**这一项与工作目录是否可删无关**：目录被共用时仍可只删本会话写出的文件 |
 | 其他·附件 | 事件流里任意带 `sha256:` `attachmentId` 的对象 | 实测三种结构：`assistant/message`/`tool/result` 的 `data.message.content[]`、`user/message` 的 `data.content[]`、`agent/inbox/spliced` 的 `data.inserted[].content[]`。实现用深度遍历（深度 8），不写死路径——只走 `message.content` 会漏掉用户上传的图片。路径候选 = `attachments.fileHostPath` → `imageHostPath` → `attachments/v1/objects/<hex[0:2]>/<hex>`，**取第一个真实存在的文件**（0.2.9 前只试 fileHostPath，它对图片引用会返回一个不存在的路径，导致静默跳过、一个都不删）；都找不到记 `missing` 并告警。**删除前必须把 id 放到其它所有会话日志里查一遍**，被引用的对象保留 |
 | 其他·子会话 | `sessionPersistence.list()` 的 `header.parentSession` | 只有 `origin === 'subagent'` 且 `isSeeded !== true` 才算子会话（探针实测 56 个会话里 24 个 `origin:"subagent"`）。**分叉也可能带 `parentSession`，绝不能当子会话删**；递归深度上限 8；**不删**子会话的 cwd |
-| 其他·定时任务 | `schedule` 域 v1 的 `tasks` 表（`<dshHome>/storages/schedule.json`） | 只删记录 JSON 里出现该会话 id 的任务；解析不到任务表时视为 0 个 |
+| 其他·定时任务 | `schedule` 域（**0.4.0 起 v3**；本机仍是 v1）的 `tasks` 表（`<dshHome>/storages/schedule.json`） | 只删记录 JSON 里出现该会话 id 的任务；解析不到任务表时视为 0 个 |
 
 三条硬性行为：
 

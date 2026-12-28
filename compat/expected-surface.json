@@ -1,13 +1,13 @@
 {
   "plugin": "dsh-plugin-delete-conversation",
-  "pluginVersion": "0.3.6",
+  "pluginVersion": "0.4.0",
   "adaptedFor": {
-    "capturedAt": "2026-12-22",
+    "capturedAt": "2026-12-28",
     "dshBuild": "DSH desktop nightly (profile 'desktop'), captured from the live inspector surface of the running Host and Client plus the installed upgrade guide and package sources",
-    "runtimeVersion": "0.3.0-rc.4",
-    "referenceSource": "installed @deepseek-ai/dsh 0.3.0-rc.4 (app.asar): docs/upgrade-guide index for v0.2.2-rc.5 -> v0.3.0-rc.2, @deepseek-ai/dsh-host-webserver/src/index.ts (auth ?? 'required'), @deepseek-ai/dsh-agent/src/archive-admission.ts (the turn activity listener), and the live host Service / client Slots inspectors",
+    "runtimeVersion": "0.4.0-rc.1",
+    "referenceSource": "installed @deepseek-ai/dsh 0.4.0-rc.1 (app.asar): docs/upgrade-guide index from v0.3.0-rc.4 through v0.4.0-alpha.3, dsh-workspace/src/index.ts + deletion.ts (deleteSession / collectDeletionSet / forgetDeletedSessions), dsh-session-persistence/src/handle.ts, the live host Service/Event inspectors, and the on-disk v3 workspace.json",
     "captureMethod": "cordis_inspect over the live runtime: host Service/Event, client Slots; plus a small ASAR reader for the installed package sources and upgrade guides; client registration proven by the live contextMenu.icon / shell.overlay occupant lists",
-    "lastUpgradeDiff": "0.2.2-rc.5 -> 0.3.0-rc.4. Two seams this plugin uses changed. (1) webServer routes now default to auth 'required' (`auth ?? 'required'` in dsh-host-webserver): a WebRoute registered without `auth` answers 401, which broke all four plugin routes (doctor included, it had always been open). Fix: the diagnostic route declares auth:'anonymous' (as it always was), and delete/scope/client-status declare a policy function that returns 'anonymous' only when the custom header is present (the handler still enforces the header) and 'required' otherwise. (2) `Agent` is now just { id: SessionId } — `agents.get(id).status` is gone, so isRunning() always returned false and the post-stop polling was skipped. Fix: ask the shipped `workspace/session-activity` waterfall (`ctx.waterfall(name, {sessionId}, () => Promise.resolve([]))`, the same call the workspace registry makes before an archive without stopActivity); it reports the turn, jobs, subagents and schedules families. Old Agent.status is kept as a fallback for older builds. Also new: SessionOrigin gained 'side' | 'rewind' — the subagent filter already requires origin === 'subagent', so those are not treated as children. Client side unchanged and verified live: contextMenu.icon occupant dsh-plugin-delete-conversation.delete active, shell.overlay occupant delete-conversation-confirm active (React 19, client primitives are now dynamic plugin packages with immediately:true, but the bare `require('<package>')` keeps returning the same exports). Storage unchanged: session.v4.jsonl.zstd (89 sessions), workspace domain v2, session_projcache v7, schedule v1. sessionPersistence.stat/open/list, workspaceRegistry archiveSession(id,{stopActivity})/detachSession/unarchiveSession/unpinSession, api-session/removed, skills.register all unchanged."
+    "lastUpgradeDiff": "0.3.0-rc.4 -> 0.4.0-rc.1. Re-audited against the guide index and the live runtime; no code change was required — doctor stayed green and the delete flow still works. Changes seen: (1) workspace storage domain v3 (workspace.json unit version 3): a record is now {title, defaultEnvironmentId, sessionIds, createdAt, updatedAt} — `path` moved into a new `environments` table (resources: [{kind:'dir', path}]) and `Workspace.path` / `Workspace.status()` are gone; membership no longer depends on a Session's directory. This plugin only reads sessionIds from a record (isWorkspaceRecord) and uses Workspace.detachSession(id) / registry.unarchiveSession / unpinSession — all still present; verified live on the migrated v3 store (6 workspaces, 6 environments). The fallback table write spreads the record, so defaultEnvironmentId survives. (2) schedule storage domain v3 (targets name a workspace by workspaceId instead of create.cwd): this machine's schedule.json was still unit v1 with zero tasks; the plugin only stringify-matches a task record for the session id — v1/v3 both work. (3) NEW official deletion API: workspaceRegistry.deleteSession(sessionId) permanently deletes a Session plus its subagent and side-conversation descendants (collectDeletionSet — forks and rewind children are NOT in it): it dispatches workspace/session-stop with {sessionIds}, waits deleteReleaseTimeoutMs (default 3000), takes sessionPersistence.reserveDeletion(id) write locks, removes stored history descendants-first, clears header index / workspace accounts / archive & pin sets and announces workspace/session-deleted {sessionIds}. sessionPersistence also gained capabilities() and reserveDeletion(). This plugin does NOT use deleteSession yet: its own scoped flow (archive gate -> activity poll -> rm log dirs -> projcache -> detach/unarchive/unpin -> api-session/removed) still works and keeps the pre-0.4 semantics (subagents only via 其他; side conversations untouched; stillInMemory can still be true). Recorded as a seam below for a later adoption. (4) workspace/session-stop payload is now {sessionIds: SessionId[]} (was {sessionId}); this plugin never listens to it directly — it relies on archiveSession({stopActivity:true}), which now dispatches the list. workspace/session-activity is still {sessionId} (waterfall) and still answers. (5) sessionPersistence.stat/open/list and SessionHandle.read(offset,length) -> {eventState, events} unchanged (offset is still the logical event seq); logs still session.v4.jsonl.zstd; session_projcache is still v7. (6) The v0.3.0-rc.4 guide entries (agent factory start, agent/request-finish, session-persistence deletion members, session-directory-readers, tool registry selector, ...) touch nothing this plugin uses. Verified live on 0.4.0-rc.1: doctor 200 ok=true requiredFailures=[]; verify-live.ps1 ALL CHECKS PASSED; /scope on the current session listed 36 produced files, 27 attachments, 3 subagents, 1 orphan; clientStatus dataAction/icon/dialog=true (client 0.3.6 bundle)."
   },
   "howToRefresh": {
     "principle": "This file is a RECORD, not a contract. The contract is the live inspector surface; re-read it before trusting anything below.",
@@ -36,19 +36,19 @@
       "id": "domain:workspace",
       "where": "host",
       "access": "ctx.get('storageDomain').get('workspace')",
-      "expected": "domain name 'workspace', version 2, default 'single' layout; table('workspaces') => {get,entries,keys,size,put,delete,update}; global => {get,set}",
+      "expected": "domain name 'workspace', version 3 since 0.4.0 (was 2), default 'single' layout; tables workspaces + environments; table('workspaces') => {get,entries,keys,size,put,delete,update}; global => {get,set}",
       "code": "src/index.js: deleteConversation() steps 3 and 4",
       "failureMode": "required (domain) / fallback (table, global)",
-      "observed": "present; on disk at <dshHome>/storages/workspace.json with unit {name:'workspace',version:2}"
+      "observed": "present; on disk at <dshHome>/storages/workspace.json with unit {name:'workspace',version:3}, 6 workspaces + 6 environments after the automatic v2->v3 migration (2026-12-28)"
     },
     {
       "id": "domain-record:workspace.workspaces",
       "where": "host",
       "access": "table('workspaces').entries() / get() / put()",
-      "expected": "record {path: string, title: string, sessionIds: string[], createdAt: string, updatedAt: string}; key = WorkspaceId",
+      "expected": "v3 record (0.4.0): {title: string, defaultEnvironmentId: string, sessionIds: string[], createdAt: string, updatedAt: string} — the v2 `path` moved into the environments table, so do NOT expect it here. isWorkspaceRecord() only requires sessionIds and the fallback write spreads the record, so no code change was needed for the shape change. key = WorkspaceId",
       "code": "src/index.js: isWorkspaceRecord(), without()",
       "failureMode": "fallback — only used when Workspace.detachSession is unavailable; unknown shapes are reported as warnings, never written",
-      "observed": "present"
+      "observed": "present; live rows carry title/defaultEnvironmentId/sessionIds/createdAt/updatedAt and no path"
     },
     {
       "id": "domain-global:workspace",
@@ -85,6 +85,24 @@
       "code": "src/index.js: deleteConversation() step 4 (deliberately last, so the archive gate outlives the physical delete)",
       "failureMode": "fallback — the domain global is written directly when these are missing",
       "observed": "present"
+    },
+    {
+      "id": "workspaceRegistry.deleteSession (new in 0.4.0, NOT used yet)",
+      "where": "host",
+      "access": "ctx.get('workspaceRegistry').deleteSession(sessionId) => Promise<readonly SessionId[]> (root first)",
+      "expected": "The shipped permanent-deletion API: the deletion set is the root plus its subagent and side-conversation descendants (forks and rewind children excluded); it dispatches workspace/session-stop {sessionIds} and waits deleteReleaseTimeoutMs (default 3000), takes sessionPersistence.reserveDeletion(id) write locks, removes stored history descendants-first, clears the header index + workspace accounts + archive/pin sets, announces workspace/session-deleted {sessionIds}; throws WorkspaceUnknownSessionError / WorkspaceSessionDeleteOriginError / WorkspaceSessionDeleteUnsupportedError (capabilities().delete false) / WorkspaceSessionReleaseTimeoutError / SessionAlreadyOwnedError / WorkspaceSessionDeleteFailedError. deleteSession does not touch session_projcache. This plugin keeps its own scoped flow for now; the seam is recorded so a later adaptation can adopt it (it would delete subagents + side conversations unconditionally, which differs from the current optional 其他 semantics).",
+      "code": "not called; src/index.js still does the archive gate -> activity poll -> rm log dirs -> projcache -> detach/unarchive/unpin -> api-session/removed path",
+      "failureMode": "optional (unused) — presence does not affect the plugin",
+      "observed": "present on 0.4.0-rc.1 (also sessionsPersistence.capabilities() and reserveDeletion(id) -> SessionDeletionReservation {delete(), release()})"
+    },
+    {
+      "id": "sessionPersistence.capabilities + reserveDeletion (new in 0.3.0-rc.4, NOT used yet)",
+      "where": "host",
+      "access": "persistence.capabilities() -> {delete: boolean}; persistence.reserveDeletion(id, options?) -> SessionDeletionReservation {delete(), release()}",
+      "expected": "Optional backend deletion capability (JSONL backend: delete true; SQLite: false). While a reservation is held, write opens and creates of that id are refused; delete() removes the stored session, then stat() returns undefined, list() omits it and open() throws SessionPersistenceNotFoundError. The plugin still deletes the log directory with fs (after the archive gate + activity poll) and does not call these members.",
+      "code": "not called (src/index.js findSessionDirs()+fs.rm is still the log removal path)",
+      "failureMode": "optional (unused)",
+      "observed": "present on 0.4.0-rc.1"
     },
     {
       "id": "sessions.get",
@@ -153,10 +171,10 @@
       "id": "domain:schedule",
       "where": "host",
       "access": "ctx.get('storageDomain').get('schedule').table('tasks')",
-      "expected": "Unit 'schedule' v1 (storages/schedule.json); table 'tasks' keyed by task id, entries()/delete() available. A task record that mentions a session id anywhere is attributable to that session; the plugin deletes only those.",
+      "expected": "Unit 'schedule' v3 since 0.4.0 (was 1: scheduled targets and webhook rules name a workspace by workspaceId instead of create.cwd); table 'tasks' keyed by task id, entries()/delete() available. A task record that mentions a session id anywhere is attributable to that session; the plugin deletes only those (the v1/v3 field change does not matter to a stringify match).",
       "code": "src/index.js: scheduleTasksTable(), listSchedulesFor(), removeSchedulesFor()",
       "failureMode": "optional — an unreadable table means zero scheduled tasks are removed; nothing else is affected",
-      "observed": "present (empty on this machine: 0 tasks)"
+      "observed": "present (empty on this machine: 0 tasks; schedule.json was still unit v1 at capture time)"
     },
     {
       "id": "layout:session-log",
@@ -189,7 +207,7 @@
       "id": "event:workspace/session-stop",
       "where": "host",
       "access": "emitted by archiveSession(..., {stopActivity:true}); mode 'parallel'",
-      "expected": "payload {sessionId}; shipped listeners cancel the running turn (agent.cancel({kind:'user'})), kill owned jobs, cancel running subagents, stop the Session's schedules. Not dispatched directly by this plugin.",
+      "expected": "payload {sessionIds: SessionId[]} since 0.4.0 (was {sessionId}); shipped listeners cancel the running turn (agent.cancel({kind:'user'})), kill owned jobs, cancel running subagents, stop the Session's schedules. Dispatched by archiveSession(..., {stopActivity:true}) with the one archived id, and by deleteSession once with the whole deletion set. Not dispatched directly by this plugin.",
       "code": "src/index.js: relied on through archiveSession",
       "failureMode": "required (transitively) — a running Session cannot be stopped without it",
       "observed": "present"
