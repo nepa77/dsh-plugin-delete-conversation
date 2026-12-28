@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '1.0.1'
+    var VERSION = '1.0.2'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -292,6 +292,9 @@ window.__ModuleLoader__.load({
           },
           scopeError: '读取删除范围失败：',
           scopeOneShot: '会话数据必删；未勾选的范围会留在磁盘上，之后需要手动删除（本会话删除后无法再通过本插件处理）',
+          ownedChoice:
+            '官方删除被拒绝了：这个会话还开在界面里（仍持有活跃写句柄）。可以点「取消」，重启 DSH 后不要打开它再从侧栏删除 → 走官方路径；或者用旧流程删除（删完需要重启才会从列表里消失）。',
+          ownedLegacy: '用旧流程删除',
           blockedNoCwd: '该会话没有记录工作目录',
           blockedMissing: '工作目录不存在或已被删除',
           blockedRoot: '拒绝删除文件系统根目录',
@@ -370,6 +373,9 @@ window.__ModuleLoader__.load({
         },
         scopeError: 'Could not read the delete scope: ',
         scopeOneShot: 'Session data is always deleted; unchecked scopes stay on disk and must be removed manually afterwards (this plugin cannot reach them once the session is gone)',
+        ownedChoice:
+          'The shipped deletion refused: this conversation is still open and holds an active write handle. Cancel, restart DSH, do not open it, then delete again to use the shipped path — or delete with the legacy flow (a restart is needed before it leaves the list).',
+        ownedLegacy: 'Use the legacy flow',
         blockedNoCwd: 'This session records no working directory',
         blockedMissing: 'The working directory does not exist',
         blockedRoot: 'Refusing to delete a filesystem root',
@@ -487,6 +493,7 @@ window.__ModuleLoader__.load({
         var scopeLoading = useSource(sources.scopeLoading)
         var scopeError = useSource(sources.scopeError)
         var choice = useSource(sources.choice)
+        var owned = useSource(sources.owned)
         if (request === null) return null
 
         var text = labels(ctx)
@@ -918,6 +925,42 @@ window.__ModuleLoader__.load({
               ),
             )
           }
+          // 1.0.2: the shipped deleteSession refused with SessionAlreadyOwnedError
+          // (the conversation is open and holds a write handle). Offer the choice:
+          // legacy flow now, or cancel and restart to use the shipped path.
+          if (owned && !busy) {
+            body.push(
+              React.createElement(
+                'div',
+                {
+                  key: 'owned-choice',
+                  role: 'alert',
+                  style: {
+                    marginTop: '8px',
+                    padding: '8px 10px',
+                    borderRadius: '8px',
+                    background: 'var(--dsw-alias-bg-layer-1, rgba(127,127,127,.12))',
+                    fontSize: '12px',
+                    lineHeight: '18px',
+                  },
+                },
+                [
+                  React.createElement('div', { key: 'text' }, text.ownedChoice),
+                  React.createElement(
+                    'div',
+                    { key: 'row', style: { display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '8px' } },
+                    [
+                      React.createElement(
+                        Button,
+                        { key: 'legacy', variant: 'outline', disabled: busy, onClick: props.confirmLegacy },
+                        text.ownedLegacy,
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            )
+          }
           // C: our own scroll column inside the Modal body — the Modal's header,
           // description and footer stay put while this scrolls.
           var scrollBody = React.createElement(
@@ -974,6 +1017,18 @@ window.__ModuleLoader__.load({
         if (note) {
           children.push(
             React.createElement('p', { key: 'failure', className: 'dsh-delete-conversation-failure', role: 'alert' }, note),
+          )
+        }
+        if (owned && !busy) {
+          children.push(React.createElement('p', { key: 'owned-choice', role: 'alert' }, text.ownedChoice))
+          children.push(
+            React.createElement('div', { key: 'owned-actions', className: 'dsh-delete-conversation-actions' }, [
+              React.createElement(
+                'button',
+                { key: 'legacy', type: 'button', disabled: busy, onClick: props.confirmLegacy },
+                text.ownedLegacy,
+              ),
+            ]),
           )
         }
         children.push(
@@ -1195,6 +1250,7 @@ window.__ModuleLoader__.load({
       var scopeLoading = createSource(false)
       var scopeError = createSource('')
       var choice = createSource({ workingDirectory: false, producedFiles: false, orphans: false })
+      var owned = createSource(false)
       var sources = {
         pending: pending,
         status: status,
@@ -1203,6 +1259,7 @@ window.__ModuleLoader__.load({
         scopeLoading: scopeLoading,
         scopeError: scopeError,
         choice: choice,
+        owned: owned,
       }
       var dataActive = { value: false }
       var dialogReady = { value: false }
@@ -1230,6 +1287,7 @@ window.__ModuleLoader__.load({
         pending.set(null)
         status.set('idle')
         message.set('')
+        owned.set(false)
       }
 
       var notify = function (line, success) {
@@ -1260,7 +1318,7 @@ window.__ModuleLoader__.load({
         })
       }
 
-      var runDelete = function (request, selected) {
+      var runDelete = function (request, selected, allowLegacy) {
         if (request === null) return
         var text = labels(ctx)
         status.set('busy')
@@ -1282,6 +1340,8 @@ window.__ModuleLoader__.load({
             extras: Boolean(selected && selected.extras),
             orphans: Boolean(selected && selected.orphans),
           },
+          // 1.0.2: only the explicit "use the legacy flow" choice allows the fallback.
+          allowLegacy: allowLegacy === true,
         }).then(function (result) {
           if (result.payload && result.payload.ok) {
             settle()
@@ -1294,12 +1354,19 @@ window.__ModuleLoader__.load({
           }
           status.set('error')
           message.set(failureReason(result))
+          owned.set(Boolean(result.payload && result.payload.code === 'session-owned'))
         })
       }
 
       var confirm = function () {
         if (status.getSnapshot() === 'busy') return
         runDelete(pending.getSnapshot(), choice.getSnapshot())
+      }
+
+      /** 1.0.2: the user picked "use the legacy flow" after session-owned. */
+      var confirmLegacy = function () {
+        if (status.getSnapshot() === 'busy') return
+        runDelete(pending.getSnapshot(), choice.getSnapshot(), true)
       }
 
       var cancel = function () {
@@ -1315,6 +1382,7 @@ window.__ModuleLoader__.load({
         if (dialogReady.value) {
           status.set('idle')
           message.set('')
+          owned.set(false)
           choice.set({ workingDirectory: false, producedGroups: { deliverable: false, process: false }, extras: false, orphans: false })
           pending.set(request)
           loadScope(sessionId)
@@ -1393,6 +1461,7 @@ window.__ModuleLoader__.load({
                 return {
                   confirm: confirm,
                   cancel: cancel,
+                  confirmLegacy: confirmLegacy,
                   setChoice: function (next) {
                     choice.set(next)
                   },

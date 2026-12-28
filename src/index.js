@@ -51,7 +51,7 @@ const path = require('node:path')
 
 const PACKAGE_NAME = 'dsh-plugin-delete-conversation'
 const ROUTE_PREFIX = '/dsh-plugin-delete-conversation'
-const VERSION = '1.0.1'
+const VERSION = '1.0.2'
 const ADAPTED_FOR = 'DSH 0.4.0-rc.1 (desktop profile)'
 /**
  * A custom header cannot be set by a cross-origin page without a CORS preflight,
@@ -1674,8 +1674,10 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
       } catch (cause) {
         // The shipped deleteSession refuses while the Session has an active write
         // handle — the currently open conversation keeps one (SessionAlreadyOwnedError).
-        // Fall back to the legacy path instead of failing the whole deletion.
+        // 1.0.2: do NOT fall back silently. Surface session-owned to the dialog so the
+        // user can pick: legacy flow (allowLegacy: true) or cancel + restart.
         if (safeGet(() => cause?.code, undefined) !== 'session-owned') throw cause
+        if (options?.allowLegacy !== true) throw cause
         warnings.push(
           'the shipped deleteSession refused this attempt: the conversation is held by an active write handle (it is open in the UI); fell back to the legacy deletion path',
         )
@@ -2133,6 +2135,9 @@ function registerRoutes(ctx, state) {
                 return await deleteConversation(ctx, state, body && body.sessionId, {
                   stopActivity: body?.stopActivity,
                   scope: body?.scope,
+                  // 1.0.2: only the user's explicit choice (the dialog's "use legacy"
+                  // button) allows the fallback after SessionAlreadyOwnedError.
+                  allowLegacy: body?.allowLegacy === true,
                 })
               }),
           }),

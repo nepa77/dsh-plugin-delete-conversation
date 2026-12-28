@@ -1011,7 +1011,7 @@ process.stdout.write('1.0.0: deleteSession refusals become coded errors; capabil
   ok('deleteSession error mapped to coded error; delete-capable=false falls back to legacy')
 }
 
-process.stdout.write('1.0.0: a session-owned refusal falls back to the legacy flow (the open session holds a write handle)\n')
+process.stdout.write('1.0.2: session-owned is returned to the dialog — only allowLegacy:true runs the legacy fallback\n')
 {
   const fixture = await makeHome()
   const { ctx, state } = makeHost(fixture)
@@ -1022,7 +1022,14 @@ process.stdout.write('1.0.0: a session-owned refusal falls back to the legacy fl
     error.name = 'SessionAlreadyOwnedError'
     throw error
   }
-  const result = await plugin.deleteConversation(ctx, fakeState(fixture), SESSION_ID)
+  await assert.rejects(
+    () => plugin.deleteConversation(ctx, fakeState(fixture), SESSION_ID),
+    (error) => error.code === 'session-owned',
+  )
+  assert.equal(await exists(fixture.logDir), true, 'no silent fallback: nothing is deleted without the user choice')
+  assert.deepEqual(state.cacheDeletes, [])
+
+  const result = await plugin.deleteConversation(ctx, fakeState(fixture), SESSION_ID, { allowLegacy: true })
   assert.equal(result.ok, true)
   assert.equal(result.removed.fallbackFromOfficial, true)
   assert.equal(result.removed.via, null)
@@ -1030,7 +1037,7 @@ process.stdout.write('1.0.0: a session-owned refusal falls back to the legacy fl
   assert.equal(await exists(fixture.logDir), false, 'the legacy flow still deletes the log directory')
   assert.deepEqual(state.cacheDeletes, [SESSION_ID], 'and the projection cache record')
   await rm(fixture.home, { recursive: true, force: true })
-  ok('deleteSession refused with SessionAlreadyOwnedError → legacy fallback deletes the same things')
+  ok('session-owned → error (nothing deleted) by default; allowLegacy:true → legacy fallback deletes')
 }
 
 process.stdout.write('doctor report\n')
