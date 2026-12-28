@@ -34,7 +34,7 @@ function Get-Text([string]$url, [string]$method = 'GET', $headers = $null, [stri
   } catch {
     $status = 0
     if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
-    return @{ status = $status; text = [string]$_.ErrorDetails.Message }
+    return @{ status = $status; text = ([string]$_.ErrorDetails.Message).Trim() }
   }
 }
 
