@@ -239,12 +239,14 @@ Harness 0.4.0-rc.1 新增 `ctx.workspaceRegistry.deleteSession(sessionId)` —�
 
 **何时走官方**：`workspaceRegistry.deleteSession` 存在，且 `sessionPersistence.capabilities().delete !== false`（JSONL 后端 true；SQLite 后端 false → 回退旧流程；DSH < 0.4.0 没有 deleteSession → 旧流程）。旧的 DIY 流程原样保留作回退（`fs.rm` 日志 → 删 projcache → `detachSession` → `unarchiveSession` / `unpinSession`）。
 
-**`session-owned`：不自动回退，由你来选**：如果官方 `deleteSession` 以 `SessionAlreadyOwnedError` 拒绝（被删除的会话**正在界面里打开**，仍持有活跃写句柄），接口返回 409 `code: 'session-owned'`，**什么都没删**。确认框里会出现一个选择块与「用旧流程删除」按钮：
+**两条路径怎么选（1.0.2）**
 
-- 点**「用旧流程删除」** → 重发 `/delete`，带 `allowLegacy: true` → 走旧流程（结果里 `removed.fallbackFromOfficial: true` + 一条 warning）
-- 或点**取消** → 重启 DSH 后**不要打开它**再从侧栏删 → 走官方路径
-
-其它官方拒绝（`unknown-session` / `delete-origin` / `delete-unsupported` / `session-still-running` / `delete-failed`）照常作为错误返回。
+- **官方路径（推荐）**：被删的会话是**冷会话** —— DSH 重启后没有被打开过（没被 resume → 没有活写句柄）。`deleteSession` 直接成功：`removed.via = 'workspaceRegistry.deleteSession'`、`removed.deletedSessionIds`、`stillInMemory: false`，**不用再重启**。
+- **打开的会话走不了官方**（0.4.0-rc.1 的限制）：DSH 重启会恢复上次的当前会话；只要它还开着 / 被加载着，就有活跃写句柄 → `deleteSession` 抛 `SessionAlreadyOwnedError` → 409 `code: 'session-owned'`（**什么都没删**）。确认框里出现选择块：
+  - 点**「用旧流程删除」** → 重发 `/delete` 带 `allowLegacy: true` → 旧流程（结果里 `removed.fallbackFromOfficial: true` + 一条 warning，`stillInMemory: true`，要重启才从列表消失）
+  - 或点**取消** → 先**切换到别的会话**（让当前视图不是它）→ 重启 DSH → 确认没打开它 → 从侧栏删 → 官方路径
+- 为什么会这样：0.4.0-rc.1 没有公开 API 能释放 live 会话的写句柄 —— `agents` 只有 get / list / create / resume…，没有 dispose；`api-session-controller` resume 后把 `AgentHandle` 丢了；`workspace/session-stop` 的监听只 cancel 回合，不 dispose 根会话的句柄。
+- 只有 `allowLegacy: true`（按钮发的）才会走旧流程；**默认不再因为 `session-owned` 自动回退**。其它官方拒绝（`unknown-session` / `delete-origin` / `delete-unsupported` / `session-still-running` / `delete-failed`）照常作为错误返回。
 
 **1.0.0 的流程**
 
@@ -261,7 +263,7 @@ Harness 0.4.0-rc.1 新增 `ctx.workspaceRegistry.deleteSession(sessionId)` —�
 |---|---|---|
 | 「其他」里的子会话 | 可选（默认不勾），只删 `origin==='subagent'` | **不再可选项**：subagent 与 side 后代**无条件**跟根一起删（fork / rewind 仍不碰） |
 | 停活 & 锁 | 自己轮询 activity 5 秒；直接删文件，无写锁 | `deleteSession` 对整集发 stop、等 `deleteReleaseTimeoutMs`（默认 3 秒）、逐成员 `reserveDeletion` 写锁；被别处持有 → `SessionAlreadyOwnedError`（`session-owned` 409） |
-| 内存里的会话 | `stillInMemory:true` 常见 → 提示重启；可能回写幽灵 projcache | 由官方 stop 流程释放；一般无需重启（仍可能因竞态写回 projcache —— 我们在 deleteSession 后按 id 删掉） |
+| 内存里的会话 | `stillInMemory:true` 常见 → 提示重启；可能回写幽灵 projcache | **官方路径只对冷会话成功**：还有活写句柄的（打开着 / 被 resume 过）→ `session-owned`，确认框让你选（见上）。成功时 `stillInMemory:false`；0.4.0-rc.1 的 stop 监听只 cancel 回合、不 dispose 根会话的句柄，所以官方并不会“释放内存里的会话” |
 | 归档 / 置顶 / 归属 | 自己 `detachSession`、`unarchiveSession`、`unpinSession` | 官方一次做完（`forgetDeletedSessions`） |
 | 不存在的 id | 返回 ok + warnings | `WorkspaceUnknownSessionError` → HTTP 404，code `unknown-session` |
 | 资格检查 | 基本不做 | 根必须存在；不能是创作者还在的 subagent（`delete-origin` 409）；后端要支持删除（`delete-unsupported` 503） |
