@@ -1040,6 +1040,37 @@ process.stdout.write('1.0.2: session-owned is returned to the dialog — only al
   ok('session-owned → error (nothing deleted) by default; allowLegacy:true → legacy fallback deletes')
 }
 
+process.stdout.write('1.0.3: empty sessions — cold root sessions with no message are found and cleaned (descendants excluded)\n')
+{
+  const EMPTY_ID = 'session-eeee0000-0000-4000-8000-000000000001'
+  const CHILD_ID = 'session-cccc0000-0000-4000-8000-000000000002'
+  const fixture = await makeHome()
+  const { ctx, state } = makeHost(fixture)
+  state.eventsById[SESSION_ID] = [{ seq: 0, type: 'user/message', data: {} }]
+  state.persistence[SESSION_ID] = {}
+  state.persistence[EMPTY_ID] = {}
+  state.eventsById[EMPTY_ID] = []
+  state.persistence[CHILD_ID] = { parentSession: SESSION_ID, origin: 'subagent' }
+  state.eventsById[CHILD_ID] = []
+  const emptyDir = path.join(fixture.sessionsRoot, '--D-work--', EMPTY_ID)
+  await mkdir(emptyDir, { recursive: true })
+  await writeFile(path.join(emptyDir, 'session.v4.jsonl.zstd'), 'x')
+
+  const report = await plugin.findEmptySessions(ctx, fakeState(fixture))
+  assert.equal(report.available, true)
+  assert.equal(report.count, 1, 'only the cold root with no message counts')
+  assert.equal(report.items[0].id, EMPTY_ID)
+
+  const cleaned = await plugin.cleanEmptySessions(ctx, fakeState(fixture))
+  assert.equal(cleaned.ok, true)
+  assert.equal(cleaned.count, 1)
+  assert.deepEqual(cleaned.removed, [EMPTY_ID])
+  assert.equal(await exists(emptyDir), false, 'the empty session log is gone')
+  assert.equal(await exists(fixture.logDir), true, 'the session that has a message is untouched')
+  await rm(fixture.home, { recursive: true, force: true })
+  ok('findEmptySessions → only message-less cold roots; cleanEmptySessions deletes just those')
+}
+
 process.stdout.write('doctor report\n')
 {
   const fixture = await makeHome()

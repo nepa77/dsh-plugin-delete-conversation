@@ -156,6 +156,16 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 - doctor 新增 optional 检查 `workspaceRegistry.deleteSession`。
 - 测试：两个 1.0.0 用例（fake registry.deleteSession 模拟；拒绝映射 + capability=false 回退）。测试数 28。
 
+## 清理空会话（1.0.3）
+
+**空会话** = 创建后从没发过消息的根 Session（日志只有 session 头 + permission/preset、sandbox/mode、approval/policy 之类的初始化事件，约 300 字节，侧栏没有标题）。
+
+- `findEmptySessions(ctx, state)`：`sessionPersistence.list()` 的根会话（无 `parentSession` / `origin`）、不在 `ctx.sessions` / `ctx.agents`（冷会话，正在编辑的新会话不会被算进去）、`sizeBytes > 4096` 直接跳过；否则 `readSessionEvents` 读最多 1000 条，出现 `user/message` / `turn/start` / `assistant/message` 就不算空。返回 `{available, count, bytes, items:[{id,cwd,createdAt,bytes}]}`。
+- `cleanEmptySessions(ctx, state)`：重新扫一遍 → 对每个 id 调 `deleteConversation(ctx, state, id, {})`（冷会话走官方 `deleteSession`）→ `{ok, count, removed, failed}`。
+- 路由：`POST <prefix>/empty-sessions`（扫描）、`POST <prefix>/empty-sessions/clean`（清理）——都要自定义请求头 + `routeAuth`。
+- 客户端：菜单 `resolve` 改为 async（`MenuContribution.resolve` 允许返回 Promise），`/empty-sessions` 有 N>0 时在「删除会话」后面追加 `清理空会话（N）` 动作；`cleanup` source 驱动一个独立确认框（Modal：标题「清理空会话」+ 列表前 30 条 + 「删除 N 个」/取消）；功能在无原语时也有自绘弹窗。
+- 测试：1.0.3 用例（只有无消息的冷根会话算空；带 `parentSession` 的子会话不算；清理只删空会话，有消息的会话原样）。测试数 30。
+
 ## 孤儿 projcache（重启后又冒出来的缓存记录）
 
 删一个当时还在内存里的会话（`lastDelete.removed.stillInMemory === true`）后，DSH 关闭时会对那个 Session 做最后一次投影缓存 checkpoint —— `dsh-session-projection-cache` 的 `session/disposed` 监听器无条件 `flushSoft(session,'detach') → write → put`。于是**重启后** `session_projcache` 里又出现这条记录（没有日志目录、不在工作区 `sessionIds`、不在归档/置顶）。它只是一条几 KB 的缓存，不计入「共用 N 个会话」，也不会出现在会话列表里。
@@ -189,6 +199,7 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 | `src/index.js` | `registerRoutes()` | 四个 HTTP 路由（doctor / delete / scope / client-status）与请求头守卫 |
 | `src/index.js` | `scanOrphanProjcache()`、`cleanOrphanProjcache()`、`collectSessionDirIds()`、`listProjcacheRecords()` | 孤儿 projcache 的检测、清理（确认框里勾选 `scope.orphans` 时执行；见上） |
 | `src/index.js` | `officialDeleteAvailable()`、`officialDeleteSession()`、`officialDeleteError()`、`collectDeletionSetIds()`、`collectExtrasForIds()`、`removeProjectionCacheRecord()` | 1.0.0 官方 `deleteSession` 主路径、删除集合与回退判定（见上） |
+| `src/index.js` | `findEmptySessions()`、`cleanEmptySessions()` + `registerRoutes()` 的 `/empty-sessions`、`/empty-sessions/clean` | 1.0.3 空会话扫描与清理（见上） |
 | `src/index.js` | `VERSION`、`ADAPTED_FOR` | 版本与适配基准 |
 | `src/client.js` | `activateDataPath()` | 0.2.2+ 的右键菜单动作、图标槽位、确认框注册 |
 | `src/client.js` | `makeConfirmDialog()`、`blockedText()`、`formatBytes()`、`createSource()` | 确认框、范围复选框与它的状态源 |

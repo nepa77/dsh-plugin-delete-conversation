@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '1.0.2'
+    var VERSION = '1.0.3'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -295,6 +295,23 @@ window.__ModuleLoader__.load({
           ownedChoice:
             '官方删除被拒绝了：这个会话还开在界面里（仍持有活跃写句柄）。可以点「取消」，重启 DSH 后不要打开它再从侧栏删除 → 走官方路径；或者用旧流程删除（删完需要重启才会从列表里消失）。',
           ownedLegacy: '用旧流程删除',
+          cleanEmptyMenu: function (count) {
+            return '清理空会话（' + count + '）'
+          },
+          cleanupTitle: '清理空会话',
+          cleanupDesc: function (count, bytes) {
+            return '找到 ' + count + ' 个从没发过消息的空会话' + (bytes ? '（' + bytes + '）' : '') + '。删除后无法恢复。'
+          },
+          cleanupConfirm: function (count) {
+            return '删除 ' + count + ' 个'
+          },
+          cleanupNone: '没有空会话',
+          cleanupDone: function (count) {
+            return '已清理 ' + count + ' 个空会话'
+          },
+          cleanupListMore: function (shown, total) {
+            return '… 还有 ' + (total - shown) + ' 条未显示'
+          },
           blockedNoCwd: '该会话没有记录工作目录',
           blockedMissing: '工作目录不存在或已被删除',
           blockedRoot: '拒绝删除文件系统根目录',
@@ -376,6 +393,23 @@ window.__ModuleLoader__.load({
         ownedChoice:
           'The shipped deletion refused: this conversation is still open and holds an active write handle. Cancel, restart DSH, do not open it, then delete again to use the shipped path — or delete with the legacy flow (a restart is needed before it leaves the list).',
         ownedLegacy: 'Use the legacy flow',
+        cleanEmptyMenu: function (count) {
+          return 'Clean up empty sessions (' + count + ')'
+        },
+        cleanupTitle: 'Clean up empty sessions',
+        cleanupDesc: function (count, bytes) {
+          return 'Found ' + count + ' empty session(s) that never received a message' + (bytes ? ' (' + bytes + ')' : '') + '. Deleting them cannot be undone.'
+        },
+        cleanupConfirm: function (count) {
+          return 'Delete ' + count
+        },
+        cleanupNone: 'No empty sessions',
+        cleanupDone: function (count) {
+          return 'Cleaned ' + count + ' empty session(s)'
+        },
+        cleanupListMore: function (shown, total) {
+          return '… ' + (total - shown) + ' more not shown'
+        },
         blockedNoCwd: 'This session records no working directory',
         blockedMissing: 'The working directory does not exist',
         blockedRoot: 'Refusing to delete a filesystem root',
@@ -494,6 +528,91 @@ window.__ModuleLoader__.load({
         var scopeError = useSource(sources.scopeError)
         var choice = useSource(sources.choice)
         var owned = useSource(sources.owned)
+        var cleanup = useSource(sources.cleanup)
+        // 1.0.3: the "clean up empty sessions" dialog (independent of a delete request).
+        if (cleanup !== null) {
+          var cleanupText = labels(ctx)
+          var cleanupItems = Array.isArray(cleanup.items) ? cleanup.items : []
+          var cleanupShown = cleanupItems.slice(0, 30)
+          var cleanupList = React.createElement(
+            'div',
+            {
+              key: 'cleanup-list',
+              style: { maxHeight: '220px', overflowY: 'auto', marginTop: '6px', fontSize: '11px', lineHeight: '16px', opacity: 0.85 },
+            },
+            cleanupShown
+              .map(function (item) {
+                return React.createElement(
+                  'div',
+                  { key: item.id, style: { wordBreak: 'break-all' } },
+                  item.id +
+                    (item.cwd ? ' · ' + item.cwd : '') +
+                    (item.createdAt ? ' · ' + new Date(item.createdAt).toLocaleString() : ''),
+                )
+              })
+              .concat(
+                cleanupItems.length > cleanupShown.length
+                  ? [
+                      React.createElement(
+                        'div',
+                        { key: 'more' },
+                        cleanupText.cleanupListMore(cleanupShown.length, cleanupItems.length),
+                      ),
+                    ]
+                  : [],
+              ),
+          )
+          if (Modal !== null && Button !== null) {
+            return React.createElement(
+              Modal,
+              {
+                open: true,
+                onClose: props.cancelCleanup,
+                closeLabel: cleanupText.close,
+                title: cleanupText.cleanupTitle,
+                description: cleanupText.cleanupDesc(cleanup.count, formatBytes(cleanup.bytes || 0)),
+                footer: React.createElement('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end' } }, [
+                  React.createElement(Button, { key: 'cancel', variant: 'outline', onClick: props.cancelCleanup }, cleanupText.cancel),
+                  React.createElement(
+                    Button,
+                    { key: 'go', variant: 'outline', onClick: props.confirmCleanup },
+                    cleanupText.cleanupConfirm(cleanup.count),
+                  ),
+                ]),
+              },
+              cleanupList,
+            )
+          }
+          return React.createElement(
+            'div',
+            { className: 'dsh-delete-conversation-scrim', role: 'presentation', onClick: props.cancelCleanup },
+            React.createElement(
+              'div',
+              {
+                className: 'dsh-delete-conversation-card',
+                role: 'dialog',
+                'aria-modal': 'true',
+                'aria-label': cleanupText.cleanupTitle,
+                onClick: function (event) {
+                  if (event && typeof event.stopPropagation === 'function') event.stopPropagation()
+                },
+              },
+              [
+                React.createElement('h2', { key: 'title' }, cleanupText.cleanupTitle),
+                React.createElement('p', { key: 'desc' }, cleanupText.cleanupDesc(cleanup.count, formatBytes(cleanup.bytes || 0))),
+                cleanupList,
+                React.createElement('div', { key: 'actions', className: 'dsh-delete-conversation-actions' }, [
+                  React.createElement('button', { key: 'cancel', type: 'button', onClick: props.cancelCleanup }, cleanupText.cancel),
+                  React.createElement(
+                    'button',
+                    { key: 'go', type: 'button', className: 'dsh-delete-conversation-danger', onClick: props.confirmCleanup },
+                    cleanupText.cleanupConfirm(cleanup.count),
+                  ),
+                ]),
+              ],
+            ),
+          )
+        }
         if (request === null) return null
 
         var text = labels(ctx)
@@ -1251,6 +1370,7 @@ window.__ModuleLoader__.load({
       var scopeError = createSource('')
       var choice = createSource({ workingDirectory: false, producedFiles: false, orphans: false })
       var owned = createSource(false)
+      var cleanup = createSource(null)
       var sources = {
         pending: pending,
         status: status,
@@ -1260,6 +1380,7 @@ window.__ModuleLoader__.load({
         scopeError: scopeError,
         choice: choice,
         owned: owned,
+        cleanup: cleanup,
       }
       var dataActive = { value: false }
       var dialogReady = { value: false }
@@ -1369,6 +1490,44 @@ window.__ModuleLoader__.load({
         runDelete(pending.getSnapshot(), choice.getSnapshot(), true)
       }
 
+      /** 1.0.3: ask the Host for the empty sessions; open the cleanup dialog when there are any. */
+      var openCleanup = function () {
+        postJson('/empty-sessions', {}).then(function (result) {
+          var text = labels(ctx)
+          var payload = result.payload
+          if (payload && payload.ok) {
+            if ((payload.count || 0) === 0) {
+              notify(text.cleanupNone, true)
+              return
+            }
+            cleanup.set(payload)
+          } else {
+            notify(failureReason(result), false)
+          }
+        })
+      }
+
+      var cancelCleanup = function () {
+        cleanup.set(null)
+      }
+
+      var confirmCleanup = function () {
+        var current = cleanup.getSnapshot()
+        if (current === null) return
+        postJson('/empty-sessions/clean', {}).then(function (result) {
+          var text = labels(ctx)
+          var payload = result.payload
+          if (payload && payload.ok) {
+            cleanup.set(null)
+            var failed = Array.isArray(payload.failed) ? payload.failed.length : 0
+            notify(text.cleanupDone(payload.count || 0) + (failed > 0 ? ' · ' + failed + ' failed' : ''), failed === 0)
+          } else {
+            cleanup.set(null)
+            notify(failureReason(result), false)
+          }
+        })
+      }
+
       var cancel = function () {
         if (status.getSnapshot() === 'busy') return
         settle()
@@ -1431,7 +1590,30 @@ window.__ModuleLoader__.load({
                   action.disabled = true
                   action.label = text.busy
                 }
-                return [action]
+                // 1.0.3: add a "clean up empty sessions (N)" row when there are any
+                // (resolve may be async; the scan is cheap — only tiny logs are read).
+                return postJson('/empty-sessions', {}).then(
+                  function (result) {
+                    var payload = result.payload
+                    if (payload && payload.ok && (payload.count || 0) > 0) {
+                      return [
+                        action,
+                        {
+                          id: ACTION_ID + '.clean-empty',
+                          label: text.cleanEmptyMenu(payload.count),
+                          separatorBefore: true,
+                          run: function () {
+                            openCleanup()
+                          },
+                        },
+                      ]
+                    }
+                    return [action]
+                  },
+                  function () {
+                    return [action]
+                  },
+                )
               },
             })
           })
@@ -1462,6 +1644,8 @@ window.__ModuleLoader__.load({
                   confirm: confirm,
                   cancel: cancel,
                   confirmLegacy: confirmLegacy,
+                  cancelCleanup: cancelCleanup,
+                  confirmCleanup: confirmCleanup,
                   setChoice: function (next) {
                     choice.set(next)
                   },

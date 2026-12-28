@@ -51,7 +51,7 @@ const path = require('node:path')
 
 const PACKAGE_NAME = 'dsh-plugin-delete-conversation'
 const ROUTE_PREFIX = '/dsh-plugin-delete-conversation'
-const VERSION = '1.0.2'
+const VERSION = '1.0.3'
 const ADAPTED_FOR = 'DSH 0.4.0-rc.1 (desktop profile)'
 /**
  * A custom header cannot be set by a cross-origin page without a CORS preflight,
@@ -1260,6 +1260,90 @@ async function cleanOrphanProjcache(ctx, state) {
   return result
 }
 
+/* ------------------------------------------------------------------ *
+ * Empty sessions (created but never messaged)
+ * ------------------------------------------------------------------ */
+
+/**
+ * 1.0.3: empty sessions — root Sessions whose log never got a message (only the
+ * session header and meta events such as permission/preset, sandbox/mode,
+ * approval/policy). Cold sessions only: anything live in this Host (the
+ * conversation being composed in, an open session) is never offered.
+ */
+async function findEmptySessions(ctx, state) {
+  const persistence = ctx.get('sessionPersistence')
+  if (typeof persistence?.list !== 'function') {
+    return { available: false, reason: 'sessionPersistence.list is unavailable', count: 0, bytes: 0, items: [] }
+  }
+  let snapshots
+  try {
+    snapshots = await persistence.list()
+  } catch (cause) {
+    return {
+      available: false,
+      reason: `sessionPersistence.list failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+      count: 0,
+      bytes: 0,
+      items: [],
+    }
+  }
+  const sessions = ctx.get('sessions')
+  const agents = ctx.get('agents')
+  const items = []
+  let bytes = 0
+  for (const snapshot of snapshots ?? []) {
+    const header = snapshot?.header
+    if (header === null || typeof header !== 'object' || typeof header.id !== 'string') continue
+    // Descendants (subagent / side), forks and rewind copies are never "empty sessions".
+    if (typeof header.parentSession === 'string' || header.origin !== undefined) continue
+    // Never offer a Session this Host holds live (e.g. a brand-new conversation being composed).
+    if (safeGet(() => sessions?.get?.(header.id), undefined) !== undefined) continue
+    if (safeGet(() => agents?.get?.(header.id), undefined) !== undefined) continue
+    // Cheap prefilter: a conversation that got any message is far larger than the
+    // few-hundred-byte initialization log; only small logs are read to confirm.
+    if (typeof snapshot.sizeBytes === 'number' && snapshot.sizeBytes > 4096) continue
+    const read = await readSessionEvents(persistence, header.id, 1000)
+    const events = read.events ?? []
+    if (
+      events.some(
+        (event) =>
+          event?.type === 'user/message' || event?.type === 'turn/start' || event?.type === 'assistant/message',
+      )
+    ) {
+      continue
+    }
+    const size = typeof snapshot.sizeBytes === 'number' ? snapshot.sizeBytes : 0
+    items.push({
+      id: header.id,
+      cwd: typeof header.cwd === 'string' ? header.cwd : null,
+      createdAt: typeof header.createdAt === 'number' ? header.createdAt : null,
+      bytes: size,
+    })
+    bytes += size
+  }
+  items.sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0))
+  return { available: true, count: items.length, bytes, items }
+}
+
+/** 1.0.3: delete every empty session findEmptySessions() reports (re-scanned first). */
+async function cleanEmptySessions(ctx, state) {
+  const report = await findEmptySessions(ctx, state)
+  if (!report.available) {
+    return { ok: false, code: 'empty-scan-unavailable', message: report.reason, count: 0, removed: [], failed: [] }
+  }
+  const removed = []
+  const failed = []
+  for (const item of report.items) {
+    try {
+      await deleteConversation(ctx, state, item.id, {})
+      removed.push(item.id)
+    } catch (cause) {
+      failed.push({ id: item.id, message: cause instanceof Error ? cause.message : String(cause) })
+    }
+  }
+  return { ok: true, count: removed.length, removed, failed }
+}
+
 async function buildDoctorReport(ctx, state) {
   const checks = []
   const check = (id, level, ok, detail) =>
@@ -2207,8 +2291,52 @@ function registerRoutes(ctx, state) {
         ),
     )
 
+    guard(
+      'empty-sessions',
+      () =>
+        ctx.effect(() =>
+          webServer.register({
+            kind: 'exact',
+            path: `${ROUTE_PREFIX}/empty-sessions`,
+            auth: routeAuth,
+            handler: (request, response) =>
+              respond(response, async () => {
+                const header = safeGet(() => request.headers?.[REQUIRED_HEADER], undefined)
+                if (typeof header !== 'string' || header.length === 0) {
+                  throw codedError('forbidden', `missing ${REQUIRED_HEADER} header`)
+                }
+                const report = await findEmptySessions(ctx, state)
+                if (!report.available) throw codedError('empty-scan-unavailable', report.reason)
+                return { ok: true, ...report }
+              }),
+          }),
+        ),
+    )
+
+    guard(
+      'empty-sessions/clean',
+      () =>
+        ctx.effect(() =>
+          webServer.register({
+            kind: 'exact',
+            path: `${ROUTE_PREFIX}/empty-sessions/clean`,
+            auth: routeAuth,
+            handler: (request, response) =>
+              respond(response, async () => {
+                const header = safeGet(() => request.headers?.[REQUIRED_HEADER], undefined)
+                if (typeof header !== 'string' || header.length === 0) {
+                  throw codedError('forbidden', `missing ${REQUIRED_HEADER} header`)
+                }
+                const result = await cleanEmptySessions(ctx, state)
+                if (!result.ok) throw codedError(result.code, result.message)
+                return result
+              }),
+          }),
+        ),
+    )
+
     ctx.logger?.info?.(
-      `[${PACKAGE_NAME}] routes ready: GET ${ROUTE_PREFIX}/doctor, POST ${ROUTE_PREFIX}/delete, POST ${ROUTE_PREFIX}/scope, POST ${ROUTE_PREFIX}/client-status`,
+      `[${PACKAGE_NAME}] routes ready: GET ${ROUTE_PREFIX}/doctor, POST ${ROUTE_PREFIX}/delete, POST ${ROUTE_PREFIX}/scope, POST ${ROUTE_PREFIX}/client-status, POST ${ROUTE_PREFIX}/empty-sessions, POST ${ROUTE_PREFIX}/empty-sessions/clean`,
     )
   })
 }
@@ -2313,3 +2441,5 @@ exports.buildDoctorReport = buildDoctorReport
 exports.registerAdaptationSkill = registerAdaptationSkill
 exports.scanOrphanProjcache = scanOrphanProjcache
 exports.cleanOrphanProjcache = cleanOrphanProjcache
+exports.findEmptySessions = findEmptySessions
+exports.cleanEmptySessions = cleanEmptySessions
