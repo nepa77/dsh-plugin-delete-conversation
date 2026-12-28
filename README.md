@@ -327,6 +327,8 @@ LICENSE                      MIT
 
 采用语义化版本，插件版本与 Harness 版本无关。功能变更、缺陷修复，以及**适配新版本 Harness** 都递增一次；适配时同时更新 `compat/expected-surface.json` 里的 `adaptedFor` 与插件版本号。
 
+**长期保留的 Release**：`v0.1.5`（最初版）与 **`v0.4.0`**（长期保留，发布新版本时不替换它）。发布下一个版本时删掉的是「上一版的最新」，这两个保留不删。
+
 ## 许可
 
 MIT，见 [LICENSE](LICENSE)。
