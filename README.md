@@ -11,10 +11,10 @@ Harness 本身只提供归档：归档会把会话移出列表，但完整保留
 | 菜单项 | 内容 |
 |---|---|
 | 前面若干项（Harness 自带） | 置顶会话 / 重命名 / 分叉会话 / 归档会话 / 会话 ID |
-| 分隔线之后、删除会话之前（本插件，仅存在空会话时） | **清理空会话（N）** |
+| 分隔线之后、删除会话之前（本插件，仅存在空会话时） | **扫把图标 + 清理空会话（N）** |
 | 最后一项（本插件） | **红色垃圾桶图标 + 删除会话**（上方有一条分组分隔线） |
 
-- 这两项都以 Harness 自己的**右键菜单动作**注册（`ctx.contextMenus` 的 `session` 目标，`afterContent: true`，排在所有内置动作之后）。1.0.5 起「清理空会话（N）」也在 `afterContent` 里并排在「删除会话」前面；两项共用上方的一条分组分隔线（由「清理空会话」带 `separatorBefore: true`，没有空会话时由「删除会话」带）。删除项 `danger: true`，图标通过 keyed Slot `contextMenu.icon` 渲染 `IconTrashOutlineRegular`，因此红字、红色悬停与分隔线都跟随主题。
+- 这两项都以 Harness 自己的**右键菜单动作**注册（`ctx.contextMenus` 的 `session` 目标，`afterContent: true`，排在所有内置动作之后）。1.0.5 起「清理空会话（N）」也在 `afterContent` 里并排在「删除会话」前面；两项共用上方的一条分组分隔线（由「清理空会话」带 `separatorBefore: true`，没有空会话时由「删除会话」带）。删除项 `danger: true`，图标通过 keyed Slot `contextMenu.icon` 渲染 `IconTrashOutlineRegular`；清理项（1.0.6 起）用同一槽位渲染插件自绘的 16 格扫把（斜柄 + 束口 + 两缕扫毛，`currentColor`、1.1px 描边），因此红字、红色悬停与分隔线仍跟随主题，扫把也随菜单文字明暗变色。
 - **选中后先弹确认框**，写明会话标题与后果，并列出**删除范围**：会话数据（必选）、工作目录、产出文件、其他。后三项默认不勾；工作目录会显示完整路径、条目数与总大小，被别的会话占用时直接禁止勾选并说明原因（显示共用会话的数量，下面有一个默认折叠的「查看是哪些会话」，展开才列出 id）；产出文件在父行下分「过程文件 / 成果」两组；其他会显示三类残留各自的数量与大小。确认框的内容区带滚动（dialog 用 `max-height:100%` 限高，内容列用 flex 收缩吃掉剩余高度，滚动只发生在这一块），名单展开再长、窗口再小，「取消 / 删除」也始终可见。确认才真正执行，取消不做任何改动。确认框使用 Harness 自带的 `Modal` + `Button` 渲染；如果某个版本的界面原语不可用，插件会用自带的同形弹窗，确认这一步永远存在。删除失败时确认框保留并显示原因。
 - 一个删除正在进行时，菜单项会显示「正在删除…」并暂时不可点，避免重复触发。
 - 在没有 `ctx.contextMenus` 的旧版 Harness 上，插件自动退回旧式组件行（同一行、同样的红色与图标，点两次确认），功能不丢失。
@@ -207,11 +207,11 @@ curl.exe -s http://127.0.0.1:<端口>/dsh-plugin-delete-conversation/doctor
 
 判定（三条都满足才算孤儿）：没有日志目录；不在 `sessionPersistence.list()` 的会话里；不被任何工作区的 `sessionIds` / `archivedSessionIds` / `pinnedSessionIds` 引用。枚举不了真实会话或读不到工作区引用时 `available:false`——确认框不显示这一行，宿主也拒绝清理。
 
-### 清理空会话（1.0.3，1.0.4 起含刚新建的 live 会话，1.0.5 起排在删除会话上方）
+### 清理空会话（1.0.3，1.0.4 起含刚新建的 live 会话，1.0.5 起排在删除会话上方，1.0.6 起带扫把图标）
 
 **空会话** = 创建后**从没发过消息**的根 Session：日志里只有 session 头与 permission/preset、sandbox/mode、approval/policy 之类的初始化事件（约 300 字节），所以侧栏里没有可显示的标题、不容易找到。
 
-- 会话右键菜单里会多出一项 **「清理空会话（N）」**（只当 `/empty-sessions` 扫到 N>0 时出现；菜单 `resolve` 异步取数）。位置在「归档会话」那一组下面、**「删除会话」上面**（两者都在菜单 footer，共用一条分隔线）
+- 会话右键菜单里会多出一项 **「扫把图标 + 清理空会话（N）」**（只当 `/empty-sessions` 扫到 N>0 时出现；菜单 `resolve` 异步取数）。位置在「归档会话」那一组下面、**「删除会话」上面**（两者都在菜单 footer，共用一条分隔线）。扫把是 1.0.6 新增的自绘图标，注册键 `dsh-plugin-delete-conversation.clean-empty`
 - 点它 → 确认框列出这 N 个空会话（id · cwd · 创建时间）→ 点「删除 N 个」→ 逐个调用 `deleteConversation`（冷会话 → 官方 `deleteSession` 路径）
 - 只算**根会话**（带 `parentSession` 或 `origin` 的不算）
 - **1.0.4：刚点「新会话」建出来、还 live 在内存里的空会话也会被列出**（`items[].live: true`，弹窗里标「刚新建」并提示）。清理时：冷会话走官方 `deleteSession`；live 的会被官方 `SessionAlreadyOwnedError` 拒绝 → 自动带 `allowLegacy: true` 走旧流程（`removed.fallbackFromOfficial: true`）→ 删完**仍需重启 DSH 才从列表消失**（`stillInMemory: true`）。

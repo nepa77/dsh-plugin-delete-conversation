@@ -57,6 +57,44 @@ window.__ModuleLoader__.load({
     var Modal = primitives ? primitives.Modal || null : null
     var Button = primitives ? primitives.Button || null : null
     var TrashIcon = primitives ? primitives.IconTrashOutlineRegular || null : null
+    /**
+     * 1.0.6: broom for the "clean up empty sessions" action. Hand-drawn on the
+     * shipped 16px outline grid (16 viewBox, 1.1px stroke, currentColor) so it
+     * keeps the same weight as the theme's product icons at the 14px menu size.
+     * The collar connects the handle to the fan-shaped bristle head; two
+     * full-length bristles keep the head legible without crowding it.
+     */
+    var BROOM_PATHS = [
+      'M14 1.4L8.8 8.2',
+      'M7.881 7.281L9.719 9.119L8.8 10.038L6.962 8.2Z',
+      'M6.962 8.2L8.8 10.038L7.457 15.2L1.8 9.543Z',
+      'M7.575 8.813L3.685 11.429',
+      'M8.187 9.425L5.572 13.314',
+    ]
+    var BroomGlyph = function BroomGlyph() {
+      return React.createElement(
+        'svg',
+        {
+          width: 14,
+          height: 14,
+          viewBox: '0 0 16 16',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.1,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+          focusable: 'false',
+        },
+        BROOM_PATHS.map(function (d, index) {
+          return React.createElement('path', {
+            key: index,
+            vectorEffect: 'non-scaling-stroke',
+            d: d,
+          })
+        }),
+      )
+    }
 
     var ROUTE = '/dsh-plugin-delete-conversation'
     var REQUEST_HEADERS = {
@@ -68,11 +106,12 @@ window.__ModuleLoader__.load({
     /** After every shipped Session action. */
     var ACTION_ORDER = 900
     var ICON_KEY = 'dsh-plugin-delete-conversation.delete'
+    var CLEAN_ICON_KEY = 'dsh-plugin-delete-conversation.clean-empty'
     var OVERLAY_ID = 'delete-conversation-confirm'
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '1.0.5'
+    var VERSION = '1.0.6'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -1616,6 +1655,7 @@ window.__ModuleLoader__.load({
                         {
                           id: ACTION_ID + '.clean-empty',
                           label: text.cleanEmptyMenu(payload.count),
+                          icon: { key: CLEAN_ICON_KEY },
                           separatorBefore: true,
                           afterContent: true,
                           run: function () {
@@ -1643,11 +1683,18 @@ window.__ModuleLoader__.load({
 
         ctx.slots.inject('contextMenu.icon', function () {
           iconReady.value = true
-          var registration = ctx.slots.register({ name: 'contextMenu.icon', key: ICON_KEY }, function DeleteGlyph() {
+          var trashRegistration = ctx.slots.register({ name: 'contextMenu.icon', key: ICON_KEY }, function DeleteGlyph() {
             return TrashIcon === null ? null : React.createElement(TrashIcon, { size: 14 })
           })
-          report('icon registered')
-          return registration
+          var broomRegistration = ctx.slots.register(
+            { name: 'contextMenu.icon', key: CLEAN_ICON_KEY },
+            BroomGlyph,
+          )
+          report('icons registered')
+          return function () {
+            broomRegistration()
+            trashRegistration()
+          }
         })
 
         ctx.slots.inject('shell.overlay', function () {

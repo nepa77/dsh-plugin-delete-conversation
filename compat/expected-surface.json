@@ -1,6 +1,6 @@
 {
   "plugin": "dsh-plugin-delete-conversation",
-  "pluginVersion": "1.0.5",
+  "pluginVersion": "1.0.6",
   "adaptedFor": {
     "capturedAt": "2026-12-28",
     "dshBuild": "DSH desktop nightly (profile 'desktop'), captured from the live inspector surface of the running Host and Client plus the installed upgrade guide and package sources",
@@ -253,7 +253,7 @@
       "where": "client",
       "access": "ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({ name: 'contextMenu.icon', key }, Icon))",
       "expected": "keyed, root scope, inline; owner props { icon: ContextMenuIcon }. An action's icon is data ({key, src?}), never a React node, and the overlay calls renderSlot with that key.",
-      "code": "src/client.js: ICON_KEY = 'dsh-plugin-delete-conversation.delete'",
+      "code": "src/client.js: ICON_KEY = 'dsh-plugin-delete-conversation.delete' (shipped trash icon); CLEAN_ICON_KEY = 'dsh-plugin-delete-conversation.clean-empty' (inline 16px broom SVG, 1.0.6)",
       "failureMode": "the action still runs without a glyph when no component matches the key; renaming the slot removes the icon only",
       "observed": "present"
     },

@@ -7,7 +7,7 @@ description: 当「删除会话」插件的菜单行不工作、消失或报错�
 
 Harness 的插件接口不承诺长期稳定，而本插件必须触碰一些 Harness 没有当作公开 API 的内部能力（会话持久化的磁盘布局、工作区存储域、会话停止路径）。因此它按"随时可以重新适配"来设计：宿主半边不导入任何 `@deepseek-ai/*` 包，所有能力都用 `ctx.get(名称)` 取用并做能力检测；也不声明 `@deepseek-ai/dsh-*` 的 peer 依赖，升级不会因为版本门被拒绝加载。
 
-**版本 1.0.0。** 本插件不与其他 bundle 共享代码，所以 Harness 升级只会影响 `compat/expected-surface.json` 里列出的那些接口面。
+**版本 1.0.6。** 本插件不与其他 bundle 共享代码，所以 Harness 升级只会影响 `compat/expected-surface.json` 里列出的那些接口面。
 
 ## 收到问题报告时的第一步
 
@@ -63,7 +63,7 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 | 依赖面 | 期望 | 失效时怎么办 |
 |---|---|---|
 | `ctx.get('contextMenus')`（0.2.2 起） | 右键菜单服务是 `ctx.provide` 的上下文成员（**不是** Cordis Service，`Service.listService` 目录里查不到）。`register({ id, target: 'session', order, resolve })` 返回注销器；`resolve(value, signal)` 返回 `MenuAction[]`，字段有 `id` / `label` / `icon?: {key,src?}` / `danger?` / `separatorBefore?` / `afterContent?` / `children?` / `failureLabel?` / `run`。`target: 'session'` 的 value 是 `{ sessionId, displayTitle }`（`ContextMenuTargetMap`） | 服务缺失（0.2.1 及更早）：插件自动退回旧式组件行，功能不丢。字段改名：按 `packages/client/ui-context-menu/src/client/types.ts` 改 `activateDataPath()` 里的动作对象 |
-| keyed Slot `contextMenu.icon` | 动作图标不再接受 React 节点，而是 `{ key }`；用 `ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({ name, key }, Icon))` 注册对应组件 | 槽位改名：改 `ICON_KEY` 与 `slots.inject` 的名字；图标组件永远返回 `null` 也不会崩 |
+| keyed Slot `contextMenu.icon` | 动作图标不再接受 React 节点，而是 `{ key }`；用 `ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({ name, key }, Icon))` 注册对应组件 | 槽位改名：改 `ICON_KEY` / `CLEAN_ICON_KEY` 与 `slots.inject` 的名字；图标组件永远返回 `null` 也不会崩 |
 | keyed Slot `shell.overlay` + `Modal` / `Button` | 确认框注册在 `shell.overlay`（`list`），`inject` 面提供 `hooks: { pending, status, message }`（裸 `getSnapshot`/`subscribe` 源即可，渲染器会生成 `usePending(selector)` 等）与 `confirm`/`cancel`；弹窗用 `Modal({open,onClose,closeLabel,title,description,footer})` + `Button({variant:'outline',disabled,onClick})` 渲染，与内置归档确认框同形。**组件导出必须用真值判断**：`Modal`/`Button` 可能是 `forwardRef`/`memo` 对象，`typeof x === 'function'` 会把它们判成不可用（0.1.7 就是这样丢了确认框） | 原语缺失只影响外观：确认框会改用插件自带的遮罩/卡片与原生按钮。`shell.overlay` 改名时确认框无处渲染，需要改到新的 overlay 槽位；浏览器会通过 `/client-status` 报 `dialog=false`，doctor 显示为 `client:confirm-dialog` |
 | 桥接 `POST /client-status` | 浏览器半边把"注册了什么"上报给宿主，doctor 以 `client:data-action` / `client:confirm-dialog` 两条 `optional` 检查与 `clientStatus` 字段展示。只存在内存里，宿主重启后需要页面重新加载一次 | 纯诊断：上报失败不影响删除。若 doctor 长期没有这两条，先确认页面加载过、再确认路由没被改名 |
 | 旧式槽位 `sidebar.workspaces.session.menu.item`（回退用） | 0.2.2 起被标注为"legacy external rows，渲染在内置 Archive 动作之前"，内置动作已迁到 `ctx.contextMenus`。本插件只在 `contextMenus` 缺失时用它，`dataActive` 为真时该组件返回 `null`，所以菜单里永远只有一项 | 只在旧版 Harness 生效；新版只要数据动作注册成功就不再渲染 |
@@ -163,7 +163,7 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 - `findEmptySessions(ctx, state)`：`sessionPersistence.list()` 的根会话（无 `parentSession` / `origin`）、`sizeBytes > 4096` 直接跳过；否则 `readSessionEvents` 读最多 1000 条，出现 `user/message` / `turn/start` / `assistant/message` 就不算空。**1.0.4：不再跳过 `ctx.sessions` / `ctx.agents` 里的 live 会话**——刚点「新会话」建出来、还没重启的空会话也要列出来（`items[].live: true`）。返回 `{available, count, bytes, items:[{id,cwd,createdAt,bytes,live}]}`。
 - `cleanEmptySessions(ctx, state)`：重新扫一遍 → 对每个 id 调 `deleteConversation(ctx, state, id, { allowLegacy: true })` → 冷会话走官方 `deleteSession`；live 的会 `SessionAlreadyOwnedError` → 因 `allowLegacy` 自动走旧流程（`stillInMemory: true`，要重启才从列表消失）→ `{ok, count, removed, failed, live}`。
 - 路由：`POST <prefix>/empty-sessions`（扫描）、`POST <prefix>/empty-sessions/clean`（清理）——都要自定义请求头 + `routeAuth`。
-- 客户端：菜单 `resolve` 改为 async（`MenuContribution.resolve` 允许返回 Promise），`/empty-sessions` 有 N>0 时追加 `清理空会话（N）` 动作。**1.0.5：菜单 footer 按数组顺序渲染（`View.tsx` 的 `items.filter(afterContent)` → `menuEntries`），所以两项都必须带 `afterContent: true`，并按 `[清理空会话, 删除会话]` 返回；`separatorBefore: true` 只放在「清理空会话」上（没有空会话时放在「删除会话」上），最终顺序：归档会话 → 分隔线 → 清理空会话（N）→ 删除会话。** `cleanup` source 驱动一个独立确认框（Modal：标题「清理空会话」+ 列表前 30 条 + 「删除 N 个」/取消）；功能在无原语时也有自绘弹窗。
+- 客户端：菜单 `resolve` 改为 async（`MenuContribution.resolve` 允许返回 Promise），`/empty-sessions` 有 N>0 时追加 `清理空会话（N）` 动作。**1.0.5：菜单 footer 按数组顺序渲染（`View.tsx` 的 `items.filter(afterContent)` → `menuEntries`），所以两项都必须带 `afterContent: true`，并按 `[清理空会话, 删除会话]` 返回；`separatorBefore: true` 只放在「清理空会话」上（没有空会话时放在「删除会话」上），最终顺序：归档会话 → 分隔线 → 清理空会话（N）→ 删除会话。** **1.0.6：清理项带 `icon: { key: CLEAN_ICON_KEY }`，`CLEAN_ICON_KEY = 'dsh-plugin-delete-conversation.clean-empty'`；同一个 `contextMenu.icon` 注入里再注册一个自绘 `BroomGlyph`（`BROOM_PATHS`：16 viewBox、斜柄 + 束口 + 扇面 + 两缕通底扫毛、`strokeWidth 1.1`、`currentColor`、圆头圆角），注册注销器改成同时释放垃圾桶与扫把两个图标。** `cleanup` source 驱动一个独立确认框（Modal：标题「清理空会话」+ 列表前 30 条 + 「删除 N 个」/取消）；功能在无原语时也有自绘弹窗。
 - 测试：1.0.3 用例（只有无消息的冷根会话算空；带 `parentSession` 的子会话不算；清理只删空会话，有消息的会话原样）。测试数 30。
 
 ## 孤儿 projcache（重启后又冒出来的缓存记录）
@@ -204,7 +204,7 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 | `src/client.js` | `activateDataPath()` | 0.2.2+ 的右键菜单动作、图标槽位、确认框注册 |
 | `src/client.js` | `makeConfirmDialog()`、`blockedText()`、`formatBytes()`、`createSource()` | 确认框、范围复选框与它的状态源 |
 | `src/client.js` | `makeLegacyRow()`、`CSS` | 旧版回退行与降级样式 |
-| `src/client.js` | `CONTRIBUTION_ID`、`ACTION_ORDER`、`ICON_KEY`、`OVERLAY_ID`、`LEGACY_SLOT`、`labels()` | 位置、图标与文案 |
+| `src/client.js` | `CONTRIBUTION_ID`、`ACTION_ORDER`、`ICON_KEY`、`CLEAN_ICON_KEY`、`BROOM_PATHS` / `BroomGlyph`、`OVERLAY_ID`、`LEGACY_SLOT`、`labels()` | 位置、图标与文案（`BroomGlyph` 是 1.0.6 清理项的扫把） |
 | `compat/expected-surface.json` | `adaptedFor` 与各 `seams[]` | 契约记录，与代码同步更新 |
 
 ## 验证顺序
