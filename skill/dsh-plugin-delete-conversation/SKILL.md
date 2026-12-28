@@ -7,7 +7,7 @@ description: 当「删除会话」插件的菜单行不工作、消失或报错�
 
 Harness 的插件接口不承诺长期稳定，而本插件必须触碰一些 Harness 没有当作公开 API 的内部能力（会话持久化的磁盘布局、工作区存储域、会话停止路径）。因此它按"随时可以重新适配"来设计：宿主半边不导入任何 `@deepseek-ai/*` 包，所有能力都用 `ctx.get(名称)` 取用并做能力检测；也不声明 `@deepseek-ai/dsh-*` 的 peer 依赖，升级不会因为版本门被拒绝加载。
 
-**版本 0.4.0。** 本插件不与其他 bundle 共享代码，所以 Harness 升级只会影响 `compat/expected-surface.json` 里列出的那些接口面。
+**版本 1.0.0。** 本插件不与其他 bundle 共享代码，所以 Harness 升级只会影响 `compat/expected-surface.json` 里列出的那些接口面。
 
 ## 收到问题报告时的第一步
 
@@ -44,7 +44,7 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 |---|---|---|
 | `ctx.get('storageDomain').get('workspace')` | **0.4.0 起域 `workspace` v3**（此前 v2），`single` 布局；`table('workspaces')` 的记录是 `{title, defaultEnvironmentId, sessionIds, createdAt, updatedAt}`（v2 的 `path` 移到了新的 `environments` 表，`Workspace.path` / `status()` 已删；成员归属不再取决于 cwd）；`global` 仍是 `{initialized,defaultWorkspaceId,workspaceIds,archivedSessionIds,pinnedSessionIds,pendingMutation?}` | 域/表改名或版本被拒：删除会以 `workspace-domain-unavailable` 中止（什么都不动）。按实时契约改域名、表名与字段名；v3 下别去读记录的 `path` |
 | `workspaceRegistry.archiveSession(id, {stopActivity:true})` | 先写归档闸门，再发 `workspace/session-stop`；这个顺序是安全性的来源。**0.4.0 起 `workspace/session-stop` 的 payload 是 `{sessionIds: [...]}`**（此前 `{sessionId}`），`archiveSession` 自己派发单元素列表 | 方法改名或消失：必须保留"先写闸门、再停止"的顺序。若只能自己发事件，payload 用 `{sessionIds: [id]}`，用 `ctx.parallel` 派发 |
-| `workspaceRegistry.deleteSession(id)`（0.4.0 新增，**插件暂未使用**） | 官方永久删除：根 + subagent/side 后代（fork、rewind 不算）；`workspace/session-stop {sessionIds}` → 等 `deleteReleaseTimeoutMs`（默认 3000）→ 逐成员 `sessionPersistence.reserveDeletion(id)` 拿写锁 → 后代先删 → 清 header 索引 / 归属 / 归档置顶 → 发 `workspace/session-deleted {sessionIds}`。不碰 `session_projcache` | 采用它的话子会话/side 会无条件被删（和现在「其他」里子会话可选不同）；当前流程仍走自有的 archive 闸门 + 轮询 + `fs.rm`。`sessionPersistence.capabilities()` / `reserveDeletion()` 也是 0.4.0 起可见 |
+| `workspaceRegistry.deleteSession(id)`（0.4.0 新增；**1.0.0 起是「会话数据」的主路径**） | 官方永久删除：根 + subagent/side 后代（fork、rewind 不算）；`workspace/session-stop {sessionIds}` → 等 `deleteReleaseTimeoutMs`（默认 3000）→ 逐成员 `sessionPersistence.reserveDeletion(id)` 拿写锁 → 后代先删 → 清 header 索引 / 归属 / 归档置顶 → 发 `workspace/session-deleted {sessionIds}`。不碰 `session_projcache` | 1.0.0 的 `officialDeleteSession()` 在 archive 闸门 + activity 轮询之后调它；返回 ids（根在前）→ 逐 id 删 projcache → 再做其它范围（附件/定时任务按**整个删除集合**收集）。子会话/side 无条件被删，「其他」里不再有子会话可选。缺失、或 `sessionPersistence.capabilities().delete === false`（SQLite）→ 旧流程回退 |
 | `workspaceRegistry.list()` → `Workspace.detachSession(id)` | 唯一会从 `sessionIds` 里移除会话的官方写入路径 | 消失时自动退化为直接写 `workspaces` 表（保留所有未修改字段） |
 | `workspaceRegistry.unarchiveSession` / `unpinSession` | 清理归档/置顶归属，走 registry 自己的串行写链 | 消失时退化为直接写域 global，并等 `pendingMutation` 结束 |
 | `ctx.get('sessions').get(id)`、`ctx.get('agents').get(id)` | `sessions.get` 判断会话是否存活。**0.3.0 起 `Agent` 只有 `{ id }`，没有 `status`**——判断"回合是否仍在运行"要问 `ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))`：返回 `SessionActivity[]`（`turn` / jobs / subagents / schedules），非空即仍在活动；`archiveSession(..., {stopActivity:true})` 之后照旧最多轮询 5 秒等它变空。旧的 `agent.status === 'running'` 只作为老版本回退 | 两个都缺失时无法判断运行状态，不要盲删；`waterfall` 缺失时退回旧 status 字段 |
@@ -127,14 +127,14 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 
 ## 删除范围（0.2.0 起，0.2.1 加「其他」）
 
-确认框里有四项：**会话数据**（必选）、**工作目录**、**产出文件**、**其他**（把附件对象、子会话、定时任务合并成一个开关，弹窗里只显示数量与大小）。
+确认框里有四项：**会话数据**（必选）、**工作目录**、**产出文件**、**其他**（附件对象 + 定时任务合并成一个开关，弹窗里只显示数量与大小）。**1.0.0 起「其他」里不再有「子会话」**——官方 `deleteSession` 会把 subagent 与 side 后代随根一起删掉，`/scope` 的 `extras.attachments` / `extras.schedules` 也改按整个删除集合统计。
 
 | 概念 | 数据来源 | 关键约束 |
 |---|---|---|
 | 工作目录 | `sessionPersistence.stat(id).header.cwd` | 必须是绝对路径且存在；护栏见上表；被别的会话共用时禁止；删除前先改名（可回滚） |
 | 产出文件 | `sessionPersistence.open(id,'read')` 的事件流 | 只取"写文件类工具调用"的参数路径 + `file`/`image` 块的 `attachment.name` 对上工作目录里真实存在的文件；按 `group: 'deliverable'`（`present`/附件卡片）与 `'process'`（其它写入工具）分两组，**界面只显示这两行**，勾一行等于全选该组；宿主按 `scope.producedGroups` 过滤，并且只用"自己重新推导出的清单"做交集（`scope.producedPaths` 亦可逐路径收窄，伪造路径无效）；**再查一遍其它会话的日志**，被写过/读过的一律保留。**这一项与工作目录是否可删无关**：目录被共用时仍可只删本会话写出的文件 |
 | 其他·附件 | 事件流里任意带 `sha256:` `attachmentId` 的对象 | 实测三种结构：`assistant/message`/`tool/result` 的 `data.message.content[]`、`user/message` 的 `data.content[]`、`agent/inbox/spliced` 的 `data.inserted[].content[]`。实现用深度遍历（深度 8），不写死路径——只走 `message.content` 会漏掉用户上传的图片。路径候选 = `attachments.fileHostPath` → `imageHostPath` → `attachments/v1/objects/<hex[0:2]>/<hex>`，**取第一个真实存在的文件**（0.2.9 前只试 fileHostPath，它对图片引用会返回一个不存在的路径，导致静默跳过、一个都不删）；都找不到记 `missing` 并告警。**删除前必须把 id 放到其它所有会话日志里查一遍**，被引用的对象保留 |
-| 其他·子会话 | `sessionPersistence.list()` 的 `header.parentSession` | 只有 `origin === 'subagent'` 且 `isSeeded !== true` 才算子会话（探针实测 56 个会话里 24 个 `origin:"subagent"`）。**分叉也可能带 `parentSession`，绝不能当子会话删**；递归深度上限 8；**不删**子会话的 cwd |
+| 子会话（1.0.0 起不在「其他」里） | `sessionPersistence.list()` 的 `header.parentSession` | **1.0.0：走官方 `deleteSession` 时 subagent 与 side 后代无条件随根删**（duplication of dsh-workspace `collectDeletionSet`：只沿 `origin === 'subagent'` 或 `'side'` 的 `parentSession` 走；fork/rewind 不算）。旧流程回退时仍是：只有 `origin === 'subagent'` 且 `isSeeded !== true` 才算子会话，在「其他」勾选时递归删（深度上限 8）；**不删**子会话的 cwd。`collectDeletionSetIds()` 在删前把整个集合算出来，用于按集合收集附件/定时任务；`listChildSessions()` 保留（旧流程 + `extras.subagents` 信息） |
 | 其他·定时任务 | `schedule` 域（**0.4.0 起 v3**；本机仍是 v1）的 `tasks` 表（`<dshHome>/storages/schedule.json`） | 只删记录 JSON 里出现该会话 id 的任务；解析不到任务表时视为 0 个 |
 
 三条硬性行为：
@@ -142,6 +142,19 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 - **顺序**：先 `rename` 工作目录 → 删会话数据 → 删改名的目录 → 处理「其他」。改不动就直接中止（此时删了 0 个文件）；会话数据中途失败会把目录改回原名。
 - **不信任客户端**：浏览器只提交三个布尔值（`scope.workingDirectory` / `scope.producedFiles` / `scope.extras`），清单由宿主在删除时重新解析并逐项校验。
 - **一切共享都保留**：附件按 id、产出文件按路径（含 JSON 转义写法）在其它会话日志里比对；只要有一个日志解不出来，就整体按"可能共享"处理（保留 + 拒绝 + 报告）。
+
+## 1.0.0：官方 deleteSession 成为主路径（DSH 0.4.0-rc.1 起）
+
+`workspaceRegistry.deleteSession(id)` 在 0.4.0-rc.1 出现；1.0.0 把它作为「会话数据」这一步的首选，旧的 DIY 流程保留作回退。
+
+- 判定：`officialDeleteAvailable(ctx)` = `typeof registry.deleteSession === 'function'` 且 `sessionPersistence.capabilities()?.delete !== false`（SQLite 后端 delete:false → 回退）。
+- 流程：预检 →（勾选工作目录就先用 rename 预检）→ 归档前置 `archiveSession(id,{stopActivity:true})` + 轮询 `session-activity` ≤5s → `officialDeleteSession()` 调 `registry.deleteSession(sessionId)` → 返回 ids（根在前）→ 对每个 id 删 `session_projcache`（`removeProjectionCacheRecord`）→ 4b/4c/4d 其它范围 → 对每个 id 发 `api-session/removed` → 校验。
+- 「其他」：不再递归子会话（`removed.extras.subagents = officialIds.slice(1)` 记录官方删掉的后代）；附件 refs 与定时任务 keys 来自 `collectExtrasForIds()`（按 `collectDeletionSetIds()` 的集合读日志）；官方路径可用时 `buildScopeReport` 也按整个集合统计 `extras.attachments` / `extras.schedules`。客户端「其他」文案去掉了子会话计数，`scopeSessionDetail` 注明含子会话与 side。
+- 错误映射：`officialDeleteError()` 把 `WorkspaceUnknownSessionError`→`unknown-session` (404)、`WorkspaceSessionDeleteOriginError`→`delete-origin` (409)、`WorkspaceSessionDeleteUnsupportedError`→`delete-unsupported` (503)、`WorkspaceSessionReleaseTimeoutError`→`session-still-running` (409)、`SessionAlreadyOwnedError`→`session-owned` (409)、`WorkspaceSessionDeleteFailedError`→`delete-failed` (500)。
+- 旧流程回退：`officialDeleteAvailable` 为 false → 原来自删的 1–4 步原样（`fs.rm` 日志、projcache、`detachSession`、`unarchiveSession` / `unpinSession`）。
+- 返回：官方路径下 `removed.via = 'workspaceRegistry.deleteSession'`、`removed.deletedSessionIds = [...]`；旧的 `removed.logDirectories` 等字段为空（字段名保留）。
+- doctor 新增 optional 检查 `workspaceRegistry.deleteSession`。
+- 测试：两个 1.0.0 用例（fake registry.deleteSession 模拟；拒绝映射 + capability=false 回退）。测试数 28。
 
 ## 孤儿 projcache（重启后又冒出来的缓存记录）
 
@@ -175,6 +188,7 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 | `src/index.js` | `resolveSessionsRoots()`、`findSessionDirs()` | 日志根目录候选与定位 |
 | `src/index.js` | `registerRoutes()` | 四个 HTTP 路由（doctor / delete / scope / client-status）与请求头守卫 |
 | `src/index.js` | `scanOrphanProjcache()`、`cleanOrphanProjcache()`、`collectSessionDirIds()`、`listProjcacheRecords()` | 孤儿 projcache 的检测、清理（确认框里勾选 `scope.orphans` 时执行；见上） |
+| `src/index.js` | `officialDeleteAvailable()`、`officialDeleteSession()`、`officialDeleteError()`、`collectDeletionSetIds()`、`collectExtrasForIds()`、`removeProjectionCacheRecord()` | 1.0.0 官方 `deleteSession` 主路径、删除集合与回退判定（见上） |
 | `src/index.js` | `VERSION`、`ADAPTED_FOR` | 版本与适配基准 |
 | `src/client.js` | `activateDataPath()` | 0.2.2+ 的右键菜单动作、图标槽位、确认框注册 |
 | `src/client.js` | `makeConfirmDialog()`、`blockedText()`、`formatBytes()`、`createSource()` | 确认框、范围复选框与它的状态源 |

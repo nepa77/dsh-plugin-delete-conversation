@@ -900,6 +900,117 @@ process.stdout.write('orphan projcache: offered by /scope, removed only when the
   ok('orphan projcache offered by /scope, cleaned only via scope.orphans; referenced records / unticked cases untouched; fails closed')
 }
 
+process.stdout.write('1.0.0: the shipped deleteSession path is preferred; the whole deletion set and its leftovers go with it\n')
+{
+  const CHILD_ID = 'session-c11d0000-0000-4000-8000-000000000001'
+  const SIDE_ID = 'session-51de0000-0000-4000-8000-000000000002'
+  const CHILD_HEX = 'd4'.repeat(32)
+  const fixture = await makeHome()
+  const { ctx, state } = makeHost(fixture)
+  for (const id of [CHILD_ID, SIDE_ID]) {
+    const dir = path.join(fixture.sessionsRoot, '--D-work--', id)
+    await mkdir(dir, { recursive: true })
+    await writeFile(path.join(dir, 'session.v4.jsonl.zstd'), 'fake-log')
+    await writeFile(
+      path.join(fixture.home, 'storages', 'session_projcache', 'sessions', `${id}.json`),
+      '{"identity":{}}',
+    )
+  }
+  const childObject = path.join(fixture.home, 'attachments', 'v1', 'objects', CHILD_HEX.slice(0, 2), CHILD_HEX)
+  await mkdir(path.dirname(childObject), { recursive: true })
+  await writeFile(childObject, 'x'.repeat(5))
+
+  state.persistence[SESSION_ID] = {}
+  state.persistence[CHILD_ID] = { parentSession: SESSION_ID, origin: 'subagent' }
+  state.persistence[SIDE_ID] = { parentSession: SESSION_ID, origin: 'side' }
+  state.eventsById[CHILD_ID] = [
+    {
+      seq: 0,
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'image', attachment: { attachmentId: `sha256:${CHILD_HEX}`, name: 'child.png', bytes: 5 } }] } },
+    },
+  ]
+  state.schedules.set('task-child', { id: 'task-child', prompt: 'ping', target: { sessionId: CHILD_ID } })
+
+  const registry = ctx.get('workspaceRegistry')
+  let officialCalls = 0
+  registry.deleteSession = async (id) => {
+    officialCalls += 1
+    assert.equal(id, SESSION_ID)
+    for (const each of [id, CHILD_ID, SIDE_ID]) {
+      delete state.persistence[each]
+      await rm(path.join(fixture.sessionsRoot, '--D-work--', each), { recursive: true, force: true })
+    }
+    return [id, CHILD_ID, SIDE_ID]
+  }
+
+  const report = await plugin.buildScopeReport(ctx, fakeState(fixture), SESSION_ID)
+  assert.equal(report.extras.attachments.count, 1, 'scope covers the attachment of a descendant')
+  assert.equal(report.extras.schedules.count, 1, 'scope covers a schedule of a descendant')
+
+  const hostState = fakeState(fixture)
+  const result = await plugin.deleteConversation(ctx, hostState, SESSION_ID, { scope: { extras: true } })
+  assert.equal(result.ok, true)
+  assert.equal(officialCalls, 1, 'the shipped deleteSession is called once')
+  assert.equal(result.removed.via, 'workspaceRegistry.deleteSession')
+  assert.deepEqual(result.removed.deletedSessionIds, [SESSION_ID, CHILD_ID, SIDE_ID])
+  assert.deepEqual(result.removed.extras.subagents, [CHILD_ID, SIDE_ID], 'the descendants are reported, not re-recursed')
+  assert.ok(state.cacheDeletes.includes(CHILD_ID) && state.cacheDeletes.includes(SIDE_ID), 'projection cache rows of every member are removed')
+  assert.ok(result.removed.extras.schedules.includes('task-child'))
+  assert.equal(state.schedules.has('task-child'), false)
+  assert.ok(result.removed.extras.attachments.deleted.includes(`sha256:${CHILD_HEX}`), 'the descendant attachment object is removed')
+  assert.equal(await exists(childObject), false)
+  assert.deepEqual(
+    state.events.map(([name, id]) => [name, id]),
+    [
+      ['api-session/removed', SESSION_ID],
+      ['api-session/removed', CHILD_ID],
+      ['api-session/removed', SIDE_ID],
+    ],
+    'every member is announced as removed',
+  )
+  assert.equal(state.archiveCalls.length, 1, 'the archive preamble still runs once before the shipped deletion')
+
+  await rm(fixture.home, { recursive: true, force: true })
+  ok('deleteSession preferred: descendants + their attachments/schedules + projcache rows gone, all ids announced')
+}
+
+process.stdout.write('1.0.0: deleteSession refusals become coded errors; capabilities().delete=false falls back to the legacy flow\n')
+{
+  const fixture = await makeHome()
+  const { ctx, state } = makeHost(fixture)
+  state.persistence[SESSION_ID] = {}
+  const registry = ctx.get('workspaceRegistry')
+  registry.deleteSession = async () => {
+    const error = new Error('no such session')
+    error.name = 'WorkspaceUnknownSessionError'
+    throw error
+  }
+  await assert.rejects(
+    () => plugin.deleteConversation(ctx, fakeState(fixture), SESSION_ID),
+    (error) => error.code === 'unknown-session',
+  )
+  assert.equal(await exists(fixture.logDir), true, 'a refused official call deletes nothing')
+
+  const fixture2 = await makeHome()
+  const second = makeHost(fixture2)
+  let called = 0
+  second.ctx.get('workspaceRegistry').deleteSession = async () => {
+    called += 1
+    return [SESSION_ID]
+  }
+  second.ctx.get('sessionPersistence').capabilities = () => ({ delete: false })
+  const legacy = await plugin.deleteConversation(second.ctx, fakeState(fixture2), SESSION_ID)
+  assert.equal(legacy.ok, true)
+  assert.equal(called, 0, 'capabilities().delete=false keeps the legacy flow')
+  assert.equal(legacy.removed.via, null)
+  assert.equal(await exists(fixture2.logDir), false)
+
+  await rm(fixture.home, { recursive: true, force: true })
+  await rm(fixture2.home, { recursive: true, force: true })
+  ok('deleteSession error mapped to coded error; delete-capable=false falls back to legacy')
+}
+
 process.stdout.write('doctor report\n')
 {
   const fixture = await makeHome()

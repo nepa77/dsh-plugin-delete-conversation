@@ -51,7 +51,7 @@ const path = require('node:path')
 
 const PACKAGE_NAME = 'dsh-plugin-delete-conversation'
 const ROUTE_PREFIX = '/dsh-plugin-delete-conversation'
-const VERSION = '0.4.0'
+const VERSION = '1.0.0'
 const ADAPTED_FOR = 'DSH 0.4.0-rc.1 (desktop profile)'
 /**
  * A custom header cannot be set by a cross-origin page without a CORS preflight,
@@ -659,6 +659,92 @@ async function listChildSessions(ctx, sessionId) {
   return children
 }
 
+/**
+ * Whether the shipped permanent-deletion API can be used on this build:
+ * `workspaceRegistry.deleteSession` exists (DSH >= 0.4.0) and the persistence
+ * backend says it can delete (`capabilities().delete`; SQLite reports false).
+ */
+function officialDeleteAvailable(ctx) {
+  const registry = ctx.get('workspaceRegistry')
+  if (typeof registry?.deleteSession !== 'function') return false
+  const persistence = ctx.get('sessionPersistence')
+  const capabilities = safeGet(
+    () => (typeof persistence?.capabilities === 'function' ? persistence.capabilities() : undefined),
+    undefined,
+  )
+  return capabilities === undefined || capabilities?.delete !== false
+}
+
+/**
+ * 1.0.0: the deletion set of the shipped `workspaceRegistry.deleteSession` — the
+ * root plus its subagent and side-conversation descendants. Mirrors
+ * @deepseek-ai/dsh-workspace's collectDeletionSet: only children whose origin is
+ * 'subagent' or 'side' are followed; forks and rewind children stay out.
+ * Read before the deletion so the set's leftovers (attachments, schedules) can
+ * be gathered while its logs still exist.
+ */
+async function collectDeletionSetIds(ctx, sessionId) {
+  const headers = []
+  const persistence = ctx.get('sessionPersistence')
+  if (typeof persistence?.list === 'function') {
+    try {
+      for (const snapshot of (await persistence.list()) ?? []) {
+        if (snapshot?.header !== null && typeof snapshot?.header === 'object') headers.push(snapshot.header)
+      }
+    } catch {
+      /* fall through with what we have */
+    }
+  }
+  try {
+    for (const session of ctx.get('sessions')?.list?.() ?? []) {
+      if (session?.header !== null && typeof session?.header === 'object') headers.push(session.header)
+    }
+  } catch {
+    /* optional */
+  }
+  const children = new Map()
+  for (const header of headers) {
+    if (typeof header?.parentSession !== 'string' || typeof header.id !== 'string') continue
+    if (header.origin !== 'subagent' && header.origin !== 'side') continue
+    const siblings = children.get(header.parentSession)
+    if (siblings === undefined) children.set(header.parentSession, [header.id])
+    else if (!siblings.includes(header.id)) siblings.push(header.id)
+  }
+  const collected = [sessionId]
+  const seen = new Set(collected)
+  for (let index = 0; index < collected.length; index += 1) {
+    for (const child of children.get(collected[index]) ?? []) {
+      if (seen.has(child)) continue
+      seen.add(child)
+      collected.push(child)
+    }
+  }
+  return collected
+}
+
+/**
+ * Attachment references and schedule keys of a whole deletion set (root first).
+ * The shipped deleteSession removes every member's history, so the leftovers of
+ * its subagent/side descendants have to be gathered from their logs beforehand.
+ * `rootEvents` lets the caller reuse the root log it already read.
+ */
+async function collectExtrasForIds(ctx, persistence, ids, rootEvents) {
+  const refs = new Map()
+  const scheduleKeys = new Set()
+  for (let index = 0; index < ids.length; index += 1) {
+    const id = ids[index]
+    const events =
+      index === 0 && Array.isArray(rootEvents)
+        ? rootEvents
+        : (await readSessionEvents(persistence, id).catch(() => ({ events: [] }))).events ?? []
+    for (const ref of collectAttachmentRefs(events)) {
+      if (!refs.has(ref.attachmentId)) refs.set(ref.attachmentId, ref)
+    }
+    for (const key of listSchedulesFor(ctx, id)) scheduleKeys.add(key)
+  }
+  return { attachments: [...refs.values()], scheduleKeys: [...scheduleKeys] }
+}
+
 /** The shipped schedule store: domain `schedule` v1, table `tasks`. */
 function scheduleTasksTable(ctx) {
   const storageDomain = ctx.get('storageDomain')
@@ -861,9 +947,16 @@ async function buildScopeReport(ctx, state, sessionId) {
   // One read of the session log feeds the produced-file list, the attachment
   // references and the "other" counts; the dialog never triggers a second pass.
   const produced = await readSessionEvents(persistence, sessionId)
-  const attachmentRefs = collectAttachmentRefs(produced.events)
   const children = await listChildSessions(ctx, sessionId)
-  const scheduleKeys = listSchedulesFor(ctx, sessionId)
+  // 1.0.0: when the shipped deleteSession is usable, it deletes the root together
+  // with its subagent and side descendants, so the leftover counts cover that
+  // whole deletion set (attachments/schedules the deletion will actually touch).
+  const deletionSet = await collectDeletionSetIds(ctx, sessionId)
+  const wholeSetExtras = officialDeleteAvailable(ctx)
+    ? await collectExtrasForIds(ctx, persistence, deletionSet, produced.events)
+    : undefined
+  const attachmentRefs = wholeSetExtras === undefined ? collectAttachmentRefs(produced.events) : wholeSetExtras.attachments
+  const scheduleKeys = wholeSetExtras === undefined ? listSchedulesFor(ctx, sessionId) : wholeSetExtras.scheduleKeys
   let producedFiles = {
     state: 'unavailable',
     files: [],
@@ -930,7 +1023,7 @@ async function buildScopeReport(ctx, state, sessionId) {
       state,
       sessionId,
       producedFiles.files,
-      children.map((child) => child.id),
+      wholeSetExtras === undefined ? children.map((child) => child.id) : deletionSet.slice(1),
     )
   }
   return {
@@ -1195,7 +1288,19 @@ async function buildDoctorReport(ctx, state) {
   )
 
   const registry = ctx.get('workspaceRegistry')
-  check('workspaceRegistry.archiveSession', 'required', typeof registry?.archiveSession === 'function', 'stops live work (writes the archive gate first)')
+  check('workspaceRegistry.archiveSession', 'required', typeof registry?.archiveSession === 'function', 'stops live work (writes the archive gate first); the legacy path without deleteSession')
+  let officialDelete = false
+  try {
+    officialDelete = officialDeleteAvailable(ctx)
+  } catch {
+    officialDelete = false
+  }
+  check(
+    'workspaceRegistry.deleteSession',
+    'optional',
+    officialDelete,
+    'the shipped permanent-deletion path (DSH >= 0.4.0) — used when present and sessionPersistence.capabilities().delete is true; otherwise the legacy flow runs',
+  )
   check('workspaceRegistry.unarchiveSession', 'fallback', typeof registry?.unarchiveSession === 'function', 'clears archivedSessionIds')
   check('workspaceRegistry.unpinSession', 'fallback', typeof registry?.unpinSession === 'function', 'clears pinnedSessionIds')
   check('workspaceRegistry.list', 'fallback', typeof registry?.list === 'function', 'returns Workspace entities for detachSession')
@@ -1317,6 +1422,70 @@ async function findSessionDirs(state, sessionId) {
   return found
 }
 
+/** Remove one projection-cache row: the domain table first, else the per-record file. */
+async function removeProjectionCacheRecord(ctx, state, id, warnings) {
+  const storageDomain = ctx.get('storageDomain')
+  const table = safeGet(() => storageDomain?.get?.('session_projcache')?.table?.('sessions'), undefined)
+  if (typeof table?.delete === 'function') {
+    try {
+      return await table.delete(id)
+    } catch (cause) {
+      warnings.push(`projection cache record was not removed: ${cause instanceof Error ? cause.message : String(cause)}`)
+      return false
+    }
+  }
+  const cacheFile = path.join(state.dshHome, 'storages', 'session_projcache', 'sessions', `${id}.json`)
+  try {
+    await fs.rm(cacheFile, { force: true })
+    return true
+  } catch (cause) {
+    warnings.push(`projection cache file was not removed: ${cause instanceof Error ? cause.message : String(cause)}`)
+    return false
+  }
+}
+
+/** Map workspaceRegistry.deleteSession's typed refusals onto the plugin's coded errors. */
+function officialDeleteError(cause) {
+  const name = safeGet(() => cause?.name, '')
+  const message = cause instanceof Error ? cause.message : String(cause)
+  const known = {
+    WorkspaceUnknownSessionError: 'unknown-session',
+    WorkspaceSessionDeleteOriginError: 'delete-origin',
+    WorkspaceSessionDeleteUnsupportedError: 'delete-unsupported',
+    WorkspaceSessionReleaseTimeoutError: 'session-still-running',
+    SessionAlreadyOwnedError: 'session-owned',
+    WorkspaceSessionDeleteFailedError: 'delete-failed',
+  }
+  const error = codedError(known[name] ?? 'official-delete-failed', message)
+  error.cause = cause
+  return error
+}
+
+/**
+ * 1.0.0: the shipped permanent-deletion path (DSH >= 0.4.0). `deleteSession`
+ * stops the whole deletion set (subagent + side descendants included), waits for
+ * their release, takes each member's write lock, removes the stored history and
+ * clears the registry references. It does NOT touch session_projcache — that is
+ * removed here for every deleted member.
+ */
+async function officialDeleteSession(ctx, state, sessionId, warnings) {
+  const registry = ctx.get('workspaceRegistry')
+  let ids
+  try {
+    ids = await registry.deleteSession(sessionId)
+  } catch (cause) {
+    throw officialDeleteError(cause)
+  }
+  if (!Array.isArray(ids) || ids.length === 0) ids = [sessionId]
+  let cacheOk = true
+  for (const id of ids) {
+    if (typeof id !== 'string' || !SESSION_ID_PATTERN.test(id)) continue
+    const ok = await removeProjectionCacheRecord(ctx, state, id, warnings)
+    if (ok === false) cacheOk = false
+  }
+  return { ids: [...ids], projectionCacheEntry: cacheOk }
+}
+
 /**
  * Permanently delete one conversation.
  *
@@ -1333,6 +1502,8 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
   const stopActivity = options.stopActivity !== false
   const warnings = []
   const removed = {
+    via: null,
+    deletedSessionIds: null,
     stoppedActivity: false,
     archivedGate: false,
     logDirectories: [],
@@ -1377,11 +1548,12 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
   if (wantsWorkdir || wantsProduced || wantsExtras) {
     const report = await buildScopeReport(ctx, state, sessionId)
     if (wantsExtras) extrasPlan = report.extras
-    // Children are about to be deleted with this Session, so their references do
-    // not count as "another session" for the share checks below.
-    childSessionIds = (report.extras?.subagents ?? [])
-      .map((child) => child?.id)
-      .filter((id) => typeof id === 'string')
+    // The deletion set is about to be deleted with this Session (the whole
+    // subagent + side tree when the shipped deleteSession is usable), so their
+    // references do not count as "another session" for the share checks below.
+    childSessionIds = officialDeleteAvailable(ctx)
+      ? (await collectDeletionSetIds(ctx, sessionId)).filter((id) => id !== sessionId)
+      : (report.extras?.subagents ?? []).map((child) => child?.id).filter((id) => typeof id === 'string')
     const excluded = new Set([sessionId, ...childSessionIds])
     if (wantsWorkdir) {
       if (report.workdir.blocked !== null) {
@@ -1455,6 +1627,8 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
   // service drop the Session's clean checkout, so this preamble runs for a cold
   // Session too. The gate is cleared at step 4, or unwound below on failure.
   let archivedGate = false
+  /** Ids deleted by the shipped deleteSession (root first), or null on the legacy path. */
+  let officialIds = null
   if (canArchive) {
     try {
       await registry.archiveSession(sessionId, { stopActivity: true })
@@ -1486,6 +1660,21 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
       }
     }
 
+    // ---- 1–4. session data ------------------------------------------------
+    // 1.0.0: the shipped permanent deletion does the whole "session data" step
+    // (stop the deletion set, write locks, stored history, registry references).
+    // Without it (older DSH, a backend without delete capability) the legacy
+    // hand-rolled flow below stays: delete the log directory, the projection
+    // cache record, the workspace accounts and the archive/pin entries ourselves.
+    if (officialDeleteAvailable(ctx)) {
+      const official = await officialDeleteSession(ctx, state, sessionId, warnings)
+      officialIds = official.ids
+      removed.via = 'workspaceRegistry.deleteSession'
+      removed.deletedSessionIds = [...official.ids]
+      removed.projectionCacheEntry = official.projectionCacheEntry
+      // What the registry cleared (workspace accounts, archive, pin) is not
+      // reported field-by-field any more; deletedSessionIds is the record.
+    } else {
   // ---- 1. the durable log (the step that can fail on a locked file) -----
   const directories = await findSessionDirs(state, sessionId)
   const failures = []
@@ -1520,23 +1709,7 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
   }
 
   // ---- 2. projection cache (derived data) ------------------------------
-  const projcacheTable = safeGet(() => storageDomain.get('session_projcache')?.table?.('sessions'), undefined)
-  if (typeof projcacheTable?.delete === 'function') {
-    removed.projectionCacheEntry = await projcacheTable.delete(sessionId).catch((cause) => {
-      warnings.push(`projection cache record was not removed: ${cause instanceof Error ? cause.message : String(cause)}`)
-      return false
-    })
-  } else {
-    const cacheFile = path.join(state.dshHome, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`)
-    await fs
-      .rm(cacheFile, { force: true })
-      .then(() => {
-        removed.projectionCacheEntry = true
-      })
-      .catch((cause) => {
-        warnings.push(`projection cache file was not removed: ${cause instanceof Error ? cause.message : String(cause)}`)
-      })
-  }
+  removed.projectionCacheEntry = await removeProjectionCacheRecord(ctx, state, sessionId, warnings)
 
   // ---- 3. workspace membership -----------------------------------------
   const workspacesTable = safeGet(() => workspaceDomain.table('workspaces'), undefined)
@@ -1632,6 +1805,7 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
       }
     }
   }
+    } // end of the legacy session-data branch (official deleteSession handled above)
 
   // ---- 4b. the extra scope: working directory or produced files --------
   if (renamedWorkdir !== undefined) {
@@ -1672,9 +1846,14 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
       attachments: { deleted: [], skipped: [], missing: [], bytes: 0 },
     }
 
-    // A subagent is an independent stored Session, so it is deleted as one. Its
-    // working directory is deliberately NOT touched: children share the parent's.
-    if (depth < 8) {
+    if (officialIds !== null) {
+      // 1.0.0: the shipped deleteSession already removed the root's subagent and
+      // side-conversation descendants together with it.
+      removedExtras.subagents = officialIds.slice(1)
+    } else if (depth < 8) {
+      // Legacy path: a subagent is an independent stored Session, so it is deleted
+      // as one. Its working directory is deliberately NOT touched: children share
+      // the parent's.
       for (const child of extras.subagents ?? []) {
         if (typeof child?.id !== 'string' || !SESSION_ID_PATTERN.test(child.id)) continue
         try {
@@ -1787,12 +1966,17 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
   // whose durable artifacts are gone still looks like "moved to ungrouped".
   removed.notified = false
   if (typeof ctx.emit === 'function') {
-    try {
-      ctx.emit('api-session/removed', sessionId)
-      removed.notified = true
-    } catch (cause) {
-      warnings.push(`the api-session/removed notification failed: ${cause instanceof Error ? cause.message : String(cause)}`)
+    let notifiedAll = true
+    const noticeIds = officialIds === null ? [sessionId] : officialIds
+    for (const id of noticeIds) {
+      try {
+        ctx.emit('api-session/removed', id)
+      } catch (cause) {
+        notifiedAll = false
+        warnings.push(`the api-session/removed notification failed for ${id}: ${cause instanceof Error ? cause.message : String(cause)}`)
+      }
     }
+    removed.notified = notifiedAll
   } else {
     warnings.push('ctx.emit is unavailable, so the browser was not told the session is gone')
   }
@@ -1855,8 +2039,10 @@ function sendJson(response, status, payload) {
 function statusFor(code) {
   if (code === 'bad-session-id') return 400
   if (code === 'forbidden') return 403
+  if (code === 'unknown-session') return 404
   if (code === 'session-running' || code === 'session-still-running') return 409
-  if (code === 'workspace-domain-unavailable' || code === 'stop-path-unavailable') return 503
+  if (code === 'delete-origin' || code === 'session-owned') return 409
+  if (code === 'workspace-domain-unavailable' || code === 'stop-path-unavailable' || code === 'delete-unsupported') return 503
   return 500
 }
 

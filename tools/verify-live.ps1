@@ -5,9 +5,8 @@
 #      carries the current source (revision + marker strings);
 #   2. GET  <prefix>/doctor   reports every required seam as ok;
 #   3. POST <prefix>/delete   refuses a request without the custom header (403);
-#   4. POST <prefix>/delete   with the header and a FABRICATED session id returns a
-#      well-formed answer, which exercises the real storage domain, the real
-#      Workspace.detachSession and the real projection-cache table without
+#   4. POST <prefix>/delete   with the header and a FABRICATED session id is refused
+#      cleanly by the shipped deleteSession (1.0.0: HTTP 404 unknown-session) without
 #      deleting anything.
 #
 # Usage:  pwsh -File tools/verify-live.ps1 [-Base http://127.0.0.1:19387]
@@ -92,13 +91,14 @@ $noHeader = Get-Text "$Base$prefix/delete" 'POST' $null "{`"sessionId`":`"$fabri
 Check 'a request without the custom header is refused' ($noHeader.status -eq 403 -or $noHeader.status -eq 401) "(status $($noHeader.status))"
 
 Section 'real services, fabricated session id (deletes nothing)'
+# 1.0.0: the shipped deleteSession refuses an unknown id with
+# WorkspaceUnknownSessionError -> HTTP 404, code unknown-session (was ok+warning).
 $guarded = Get-Text "$Base$prefix/delete" 'POST' @{ 'x-dsh-plugin-delete-conversation' = '1' } "{`"sessionId`":`"$fabricated`"}"
-Check 'the call returns JSON' ($guarded.status -eq 200 -and $guarded.text.StartsWith('{')) "(status $($guarded.status) $($guarded.text))"
+Check 'the call answers JSON' ($guarded.text.StartsWith('{')) "(status $($guarded.status) $($guarded.text))"
 if ($guarded.text.StartsWith('{')) {
   $result = $guarded.text | ConvertFrom-Json
-  Check 'the real storage domain + registry accepted every call' ($result.ok -eq $true) "$($result.code): $($result.message)"
-  Write-Host "  removed=$($result.removed | ConvertTo-Json -Compress)"
-  Write-Host "  warnings=$($result.warnings | ConvertTo-Json -Compress)"
+  Check 'the shipped deleteSession refuses the unknown id cleanly' ($guarded.status -eq 404 -and $result.ok -eq $false -and $result.code -eq 'unknown-session') "$($guarded.status) $($result.code): $($result.message)"
+  Write-Host "  code=$($result.code) message=$($result.message)"
 }
 
 Section 'result'

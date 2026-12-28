@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '0.4.0'
+    var VERSION = '1.0.0'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -243,7 +243,7 @@ window.__ModuleLoader__.load({
           dialogFailed: '确认框渲染失败',
           scopeTitle: '删除范围',
           scopeSession: '会话数据（必选）',
-          scopeSessionDetail: '事件日志、投影缓存、列表归属',
+          scopeSessionDetail: '事件日志、投影缓存、列表归属（含子会话与 side 会话）',
           scopeWorkdir: '工作目录',
           scopeProduced: '产出文件',
           scopeIncluded: '已包含在工作目录里',
@@ -273,21 +273,19 @@ window.__ModuleLoader__.load({
           scopeProducedNone: '会话记录里没有可解析的写入路径',
           scopeProducedUnavailable: '无法读取会话记录',
           scopeOther: '其他',
-          scopeOtherDetail: function (attachments, bytes, subagents, schedules) {
+          scopeOtherDetail: function (attachments, bytes, schedules) {
             return (
               '会话附件 ' +
               attachments +
               ' 个' +
               (bytes ? '（' + bytes + '）' : '') +
-              ' · 子会话 ' +
-              subagents +
-              ' 个 · 定时任务 ' +
+              ' · 定时任务 ' +
               schedules +
               ' 个'
             )
           },
           scopeOtherEmpty: '没有其他残留',
-          scopeOtherNote: '只删除未被其它会话引用的附件；子会话会连同它自己的数据一起删除',
+          scopeOtherNote: '只删除未被其它会话引用的附件；子会话与 side 会话会随会话数据一起删除',
           scopeOrphans: '孤儿缓存',
           scopeOrphansDetail: function (count, bytes) {
             return count + ' 条' + (bytes ? '（' + bytes + '）' : '') + ' · 已删除会话残留的投影缓存记录'
@@ -325,7 +323,7 @@ window.__ModuleLoader__.load({
         dialogFailed: 'The confirmation dialog failed to render',
         scopeTitle: 'Delete scope',
         scopeSession: 'Session data (required)',
-        scopeSessionDetail: 'event log, projection cache, list membership',
+        scopeSessionDetail: 'event log, projection cache, list membership (subagent and side sessions included)',
         scopeWorkdir: 'Working directory',
         scopeProduced: 'Produced files',
         scopeIncluded: 'Included in the working directory',
@@ -355,19 +353,17 @@ window.__ModuleLoader__.load({
         scopeProducedNone: 'The session log names no writable file paths',
         scopeProducedUnavailable: 'The session log could not be read',
         scopeOther: 'Other',
-        scopeOtherDetail: function (attachments, bytes, subagents, schedules) {
+        scopeOtherDetail: function (attachments, bytes, schedules) {
           return (
             'attachment objects: ' +
             attachments +
             (bytes ? ' (' + bytes + ')' : '') +
-            ' · subagent sessions: ' +
-            subagents +
             ' · scheduled tasks: ' +
             schedules
           )
         },
         scopeOtherEmpty: 'No other leftovers',
-        scopeOtherNote: 'Only attachment objects no other session references are removed; subagent sessions are deleted with their own data',
+        scopeOtherNote: 'Only attachment objects no other session references are removed; subagent and side sessions are deleted together with the session data',
         scopeOrphans: 'Orphan caches',
         scopeOrphansDetail: function (count, bytes) {
           return count + (bytes ? ' (' + bytes + ')' : '') + ' · projection-cache records left by deleted sessions'
@@ -772,14 +768,14 @@ window.__ModuleLoader__.load({
         rows.push(groupRow('process', text.scopeProcess, processFiles))
         rows.push(groupRow('deliverable', text.scopeDeliverables, deliverableFiles))
 
-        // 4. everything else, merged into one option: attachment objects,
-        //    subagent sessions and scheduled tasks.
+        // 4. everything else, merged into one option: attachment objects and
+        //    scheduled tasks. 1.0.0: subagent + side sessions are no longer an
+        //    option — the shipped deleteSession removes them with the session data.
         var extras = scope !== null && typeof scope === 'object' && scope.extras !== null ? scope.extras : null
         var attachmentCount = extras !== null && extras.attachments ? Number(extras.attachments.count) || 0 : 0
         var attachmentBytes = extras !== null && extras.attachments ? formatBytes(extras.attachments.bytes) : ''
-        var subagentCount = extras !== null && Array.isArray(extras.subagents) ? extras.subagents.length : 0
         var scheduleCount = extras !== null && extras.schedules ? Number(extras.schedules.count) || 0 : 0
-        var extrasTotal = attachmentCount + subagentCount + scheduleCount
+        var extrasTotal = attachmentCount + scheduleCount
         var withExtras = extrasTotal > 0 && choice.extras === true
         rows.push(
           React.createElement(
@@ -817,7 +813,7 @@ window.__ModuleLoader__.load({
                       : ''
                     : extrasTotal === 0
                       ? text.scopeOtherEmpty
-                      : text.scopeOtherDetail(attachmentCount, attachmentBytes, subagentCount, scheduleCount),
+                      : text.scopeOtherDetail(attachmentCount, attachmentBytes, scheduleCount),
                 ),
                 withExtras
                   ? React.createElement(
