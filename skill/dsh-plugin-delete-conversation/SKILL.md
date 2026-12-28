@@ -160,8 +160,8 @@ curl.exe -s http://127.0.0.1:19387/dsh-plugin-delete-conversation/doctor
 
 **空会话** = 创建后从没发过消息的根 Session（日志只有 session 头 + permission/preset、sandbox/mode、approval/policy 之类的初始化事件，约 300 字节，侧栏没有标题）。
 
-- `findEmptySessions(ctx, state)`：`sessionPersistence.list()` 的根会话（无 `parentSession` / `origin`）、不在 `ctx.sessions` / `ctx.agents`（冷会话，正在编辑的新会话不会被算进去）、`sizeBytes > 4096` 直接跳过；否则 `readSessionEvents` 读最多 1000 条，出现 `user/message` / `turn/start` / `assistant/message` 就不算空。返回 `{available, count, bytes, items:[{id,cwd,createdAt,bytes}]}`。
-- `cleanEmptySessions(ctx, state)`：重新扫一遍 → 对每个 id 调 `deleteConversation(ctx, state, id, {})`（冷会话走官方 `deleteSession`）→ `{ok, count, removed, failed}`。
+- `findEmptySessions(ctx, state)`：`sessionPersistence.list()` 的根会话（无 `parentSession` / `origin`）、`sizeBytes > 4096` 直接跳过；否则 `readSessionEvents` 读最多 1000 条，出现 `user/message` / `turn/start` / `assistant/message` 就不算空。**1.0.4：不再跳过 `ctx.sessions` / `ctx.agents` 里的 live 会话**——刚点「新会话」建出来、还没重启的空会话也要列出来（`items[].live: true`）。返回 `{available, count, bytes, items:[{id,cwd,createdAt,bytes,live}]}`。
+- `cleanEmptySessions(ctx, state)`：重新扫一遍 → 对每个 id 调 `deleteConversation(ctx, state, id, { allowLegacy: true })` → 冷会话走官方 `deleteSession`；live 的会 `SessionAlreadyOwnedError` → 因 `allowLegacy` 自动走旧流程（`stillInMemory: true`，要重启才从列表消失）→ `{ok, count, removed, failed, live}`。
 - 路由：`POST <prefix>/empty-sessions`（扫描）、`POST <prefix>/empty-sessions/clean`（清理）——都要自定义请求头 + `routeAuth`。
 - 客户端：菜单 `resolve` 改为 async（`MenuContribution.resolve` 允许返回 Promise），`/empty-sessions` 有 N>0 时在「删除会话」后面追加 `清理空会话（N）` 动作；`cleanup` source 驱动一个独立确认框（Modal：标题「清理空会话」+ 列表前 30 条 + 「删除 N 个」/取消）；功能在无原语时也有自绘弹窗。
 - 测试：1.0.3 用例（只有无消息的冷根会话算空；带 `parentSession` 的子会话不算；清理只删空会话，有消息的会话原样）。测试数 30。

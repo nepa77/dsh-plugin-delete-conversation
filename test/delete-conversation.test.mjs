@@ -1071,6 +1071,51 @@ process.stdout.write('1.0.3: empty sessions — cold root sessions with no messa
   ok('findEmptySessions → only message-less cold roots; cleanEmptySessions deletes just those')
 }
 
+process.stdout.write('1.0.4: a just-created (live) empty session is listed with live:true and cleaned via the legacy fallback\n')
+{
+  const EMPTY_ID = 'session-1111eeee-0000-4000-8000-000000000003'
+  const fixture = await makeHome()
+  const { ctx, state } = makeHost(fixture)
+  state.eventsById[SESSION_ID] = [{ seq: 0, type: 'user/message', data: {} }]
+  state.persistence[SESSION_ID] = {}
+  state.persistence[EMPTY_ID] = {}
+  state.eventsById[EMPTY_ID] = []
+  const emptyDir = path.join(fixture.sessionsRoot, '--D-work--', EMPTY_ID)
+  await mkdir(emptyDir, { recursive: true })
+  await writeFile(path.join(emptyDir, 'session.v4.jsonl.zstd'), 'x')
+
+  const baseGet = ctx.get
+  ctx.get = (name) =>
+    name === 'sessions'
+      ? { get: (id) => (id === EMPTY_ID ? { id: EMPTY_ID } : baseGet('sessions').get(id)) }
+      : baseGet(name)
+  const registry = ctx.get('workspaceRegistry')
+  const baseArchive = registry.archiveSession
+  registry.archiveSession = async (id, options) => {
+    if (id === EMPTY_ID) return
+    return baseArchive(id, options)
+  }
+  registry.deleteSession = async () => {
+    const error = new Error('session is already owned by an active write handle')
+    error.name = 'SessionAlreadyOwnedError'
+    throw error
+  }
+
+  const report = await plugin.findEmptySessions(ctx, fakeState(fixture))
+  assert.equal(report.count, 1, 'a live empty session is listed now (no restart needed)')
+  assert.equal(report.items[0].id, EMPTY_ID)
+  assert.equal(report.items[0].live, true, 'marked live')
+
+  const cleaned = await plugin.cleanEmptySessions(ctx, fakeState(fixture))
+  assert.equal(cleaned.ok, true)
+  assert.equal(cleaned.live, 1)
+  assert.deepEqual(cleaned.removed, [EMPTY_ID], 'the live empty session is removed via the allowLegacy fallback')
+  assert.equal(await exists(emptyDir), false)
+
+  await rm(fixture.home, { recursive: true, force: true })
+  ok('live empty session listed without restart; cleanup falls back to the legacy flow for it')
+}
+
 process.stdout.write('doctor report\n')
 {
   const fixture = await makeHome()

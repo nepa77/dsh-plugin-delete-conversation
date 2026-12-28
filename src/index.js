@@ -51,7 +51,7 @@ const path = require('node:path')
 
 const PACKAGE_NAME = 'dsh-plugin-delete-conversation'
 const ROUTE_PREFIX = '/dsh-plugin-delete-conversation'
-const VERSION = '1.0.3'
+const VERSION = '1.0.4'
 const ADAPTED_FOR = 'DSH 0.4.0-rc.1 (desktop profile)'
 /**
  * A custom header cannot be set by a cross-origin page without a CORS preflight,
@@ -1296,9 +1296,13 @@ async function findEmptySessions(ctx, state) {
     if (header === null || typeof header !== 'object' || typeof header.id !== 'string') continue
     // Descendants (subagent / side), forks and rewind copies are never "empty sessions".
     if (typeof header.parentSession === 'string' || header.origin !== undefined) continue
-    // Never offer a Session this Host holds live (e.g. a brand-new conversation being composed).
-    if (safeGet(() => sessions?.get?.(header.id), undefined) !== undefined) continue
-    if (safeGet(() => agents?.get?.(header.id), undefined) !== undefined) continue
+    // 1.0.4: a brand-new conversation ("新会话") is live in this Host — exactly the
+    // kind of empty session to offer. Mark it live: the dialog says so and the
+    // cleanup falls back to the legacy flow for it (the shipped deleteSession
+    // refuses a session that still has an active write handle).
+    const live =
+      safeGet(() => sessions?.get?.(header.id), undefined) !== undefined ||
+      safeGet(() => agents?.get?.(header.id), undefined) !== undefined
     // Cheap prefilter: a conversation that got any message is far larger than the
     // few-hundred-byte initialization log; only small logs are read to confirm.
     if (typeof snapshot.sizeBytes === 'number' && snapshot.sizeBytes > 4096) continue
@@ -1318,6 +1322,7 @@ async function findEmptySessions(ctx, state) {
       cwd: typeof header.cwd === 'string' ? header.cwd : null,
       createdAt: typeof header.createdAt === 'number' ? header.createdAt : null,
       bytes: size,
+      live,
     })
     bytes += size
   }
@@ -1335,13 +1340,16 @@ async function cleanEmptySessions(ctx, state) {
   const failed = []
   for (const item of report.items) {
     try {
-      await deleteConversation(ctx, state, item.id, {})
+      // 1.0.4: allowLegacy lets a live (just-created) empty session fall back to the
+      // legacy flow after SessionAlreadyOwnedError; cold ones still use the shipped
+      // deleteSession.
+      await deleteConversation(ctx, state, item.id, { allowLegacy: true })
       removed.push(item.id)
     } catch (cause) {
       failed.push({ id: item.id, message: cause instanceof Error ? cause.message : String(cause) })
     }
   }
-  return { ok: true, count: removed.length, removed, failed }
+  return { ok: true, count: removed.length, removed, failed, live: report.items.filter((item) => item.live === true).length }
 }
 
 async function buildDoctorReport(ctx, state) {

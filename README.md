@@ -206,13 +206,14 @@ curl.exe -s http://127.0.0.1:<端口>/dsh-plugin-delete-conversation/doctor
 
 判定（三条都满足才算孤儿）：没有日志目录；不在 `sessionPersistence.list()` 的会话里；不被任何工作区的 `sessionIds` / `archivedSessionIds` / `pinnedSessionIds` 引用。枚举不了真实会话或读不到工作区引用时 `available:false`——确认框不显示这一行，宿主也拒绝清理。
 
-### 清理空会话（1.0.3）
+### 清理空会话（1.0.3，1.0.4 起含刚新建的 live 会话）
 
 **空会话** = 创建后**从没发过消息**的根 Session：日志里只有 session 头与 permission/preset、sandbox/mode、approval/policy 之类的初始化事件（约 300 字节），所以侧栏里没有可显示的标题、不容易找到。
 
 - 会话右键菜单里会多出一项 **「清理空会话（N）」**（只当 `/empty-sessions` 扫到 N>0 时出现；菜单 `resolve` 异步取数）
 - 点它 → 确认框列出这 N 个空会话（id · cwd · 创建时间）→ 点「删除 N 个」→ 逐个调用 `deleteConversation`（冷会话 → 官方 `deleteSession` 路径）
-- 只算**根会话**（带 `parentSession` 或 `origin` 的不算）且**必须是冷会话**（在 `ctx.sessions` / `ctx.agents` 里活着的跳过 —— 正在编辑的新会话不会被列出来）
+- 只算**根会话**（带 `parentSession` 或 `origin` 的不算）
+- **1.0.4：刚点「新会话」建出来、还 live 在内存里的空会话也会被列出**（`items[].live: true`，弹窗里标「刚新建」并提示）。清理时：冷会话走官方 `deleteSession`；live 的会被官方 `SessionAlreadyOwnedError` 拒绝 → 自动带 `allowLegacy: true` 走旧流程（`removed.fallbackFromOfficial: true`）→ 删完**仍需重启 DSH 才从列表消失**（`stillInMemory: true`）。
 - 判定：读该会话的事件（最多 1000 条；日志 > 4 KB 直接跳过不读）——出现 `user/message` / `turn/start` / `assistant/message` 就不算空
 - 两条 HTTP 路由（同样的自定义请求头）：`POST /empty-sessions` → `{available, count, bytes, items:[{id,cwd,createdAt,bytes}]}`；`POST /empty-sessions/clean` → `{ok, count, removed, failed}`
 

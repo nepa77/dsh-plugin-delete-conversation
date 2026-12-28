@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '1.0.3'
+    var VERSION = '1.0.4'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -312,6 +312,10 @@ window.__ModuleLoader__.load({
           cleanupListMore: function (shown, total) {
             return '… 还有 ' + (total - shown) + ' 条未显示'
           },
+          cleanupLiveNote: function (count) {
+            return '其中 ' + count + ' 个还开在内存里（刚新建）：会用旧流程删除，删完需要重启 DSH 才会从列表消失。'
+          },
+          cleanupLiveTag: '刚新建',
           blockedNoCwd: '该会话没有记录工作目录',
           blockedMissing: '工作目录不存在或已被删除',
           blockedRoot: '拒绝删除文件系统根目录',
@@ -410,6 +414,10 @@ window.__ModuleLoader__.load({
         cleanupListMore: function (shown, total) {
           return '… ' + (total - shown) + ' more not shown'
         },
+        cleanupLiveNote: function (count) {
+          return count + ' of them are still live (just created): they use the legacy flow and need a DSH restart to leave the list.'
+        },
+        cleanupLiveTag: 'just created',
         blockedNoCwd: 'This session records no working directory',
         blockedMissing: 'The working directory does not exist',
         blockedRoot: 'Refusing to delete a filesystem root',
@@ -534,6 +542,12 @@ window.__ModuleLoader__.load({
           var cleanupText = labels(ctx)
           var cleanupItems = Array.isArray(cleanup.items) ? cleanup.items : []
           var cleanupShown = cleanupItems.slice(0, 30)
+          var cleanupLiveCount = cleanupItems.filter(function (item) {
+            return item.live === true
+          }).length
+          var cleanupDesc =
+            cleanupText.cleanupDesc(cleanup.count, formatBytes(cleanup.bytes || 0)) +
+            (cleanupLiveCount > 0 ? ' ' + cleanupText.cleanupLiveNote(cleanupLiveCount) : '')
           var cleanupList = React.createElement(
             'div',
             {
@@ -547,7 +561,8 @@ window.__ModuleLoader__.load({
                   { key: item.id, style: { wordBreak: 'break-all' } },
                   item.id +
                     (item.cwd ? ' · ' + item.cwd : '') +
-                    (item.createdAt ? ' · ' + new Date(item.createdAt).toLocaleString() : ''),
+                    (item.createdAt ? ' · ' + new Date(item.createdAt).toLocaleString() : '') +
+                    (item.live === true ? ' · ' + cleanupText.cleanupLiveTag : ''),
                 )
               })
               .concat(
@@ -570,7 +585,7 @@ window.__ModuleLoader__.load({
                 onClose: props.cancelCleanup,
                 closeLabel: cleanupText.close,
                 title: cleanupText.cleanupTitle,
-                description: cleanupText.cleanupDesc(cleanup.count, formatBytes(cleanup.bytes || 0)),
+                description: cleanupDesc,
                 footer: React.createElement('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end' } }, [
                   React.createElement(Button, { key: 'cancel', variant: 'outline', onClick: props.cancelCleanup }, cleanupText.cancel),
                   React.createElement(
@@ -599,7 +614,7 @@ window.__ModuleLoader__.load({
               },
               [
                 React.createElement('h2', { key: 'title' }, cleanupText.cleanupTitle),
-                React.createElement('p', { key: 'desc' }, cleanupText.cleanupDesc(cleanup.count, formatBytes(cleanup.bytes || 0))),
+                React.createElement('p', { key: 'desc' }, cleanupDesc),
                 cleanupList,
                 React.createElement('div', { key: 'actions', className: 'dsh-delete-conversation-actions' }, [
                   React.createElement('button', { key: 'cancel', type: 'button', onClick: props.cancelCleanup }, cleanupText.cancel),
