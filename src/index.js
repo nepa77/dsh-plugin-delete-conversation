@@ -51,7 +51,7 @@ const path = require('node:path')
 
 const PACKAGE_NAME = 'dsh-plugin-delete-conversation'
 const ROUTE_PREFIX = '/dsh-plugin-delete-conversation'
-const VERSION = '1.0.0'
+const VERSION = '1.0.1'
 const ADAPTED_FOR = 'DSH 0.4.0-rc.1 (desktop profile)'
 /**
  * A custom header cannot be set by a cross-origin page without a CORS preflight,
@@ -1504,6 +1504,7 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
   const removed = {
     via: null,
     deletedSessionIds: null,
+    fallbackFromOfficial: false,
     stoppedActivity: false,
     archivedGate: false,
     logDirectories: [],
@@ -1666,8 +1667,22 @@ async function deleteConversation(ctx, state, sessionId, options = {}) {
     // Without it (older DSH, a backend without delete capability) the legacy
     // hand-rolled flow below stays: delete the log directory, the projection
     // cache record, the workspace accounts and the archive/pin entries ourselves.
+    let official = null
     if (officialDeleteAvailable(ctx)) {
-      const official = await officialDeleteSession(ctx, state, sessionId, warnings)
+      try {
+        official = await officialDeleteSession(ctx, state, sessionId, warnings)
+      } catch (cause) {
+        // The shipped deleteSession refuses while the Session has an active write
+        // handle — the currently open conversation keeps one (SessionAlreadyOwnedError).
+        // Fall back to the legacy path instead of failing the whole deletion.
+        if (safeGet(() => cause?.code, undefined) !== 'session-owned') throw cause
+        warnings.push(
+          'the shipped deleteSession refused this attempt: the conversation is held by an active write handle (it is open in the UI); fell back to the legacy deletion path',
+        )
+        removed.fallbackFromOfficial = true
+      }
+    }
+    if (official !== null) {
       officialIds = official.ids
       removed.via = 'workspaceRegistry.deleteSession'
       removed.deletedSessionIds = [...official.ids]

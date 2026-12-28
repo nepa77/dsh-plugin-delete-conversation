@@ -239,6 +239,8 @@ Harness 0.4.0-rc.1 新增 `ctx.workspaceRegistry.deleteSession(sessionId)` —�
 
 **何时走官方**：`workspaceRegistry.deleteSession` 存在，且 `sessionPersistence.capabilities().delete !== false`（JSONL 后端 true；SQLite 后端 false → 回退旧流程；DSH < 0.4.0 没有 deleteSession → 旧流程）。旧的 DIY 流程原样保留作回退（`fs.rm` 日志 → 删 projcache → `detachSession` → `unarchiveSession` / `unpinSession`）。
 
+**`session-owned` 也会回退**：如果官方 `deleteSession` 以 `SessionAlreadyOwnedError` 拒绝（被删除的会话**正在界面里打开**，仍持有活写句柄），插件**自动回退到旧流程**，而不是报错：响应里 `removed.fallbackFromOfficial: true`，并带一条 warning。其它官方拒绝（`unknown-session` / `delete-origin` / `delete-unsupported` / `session-still-running` / `delete-failed`）仍照常作为错误返回。
+
 **1.0.0 的流程**
 
 1. 预检（同旧流程）+ 可选的「工作目录改名」预检

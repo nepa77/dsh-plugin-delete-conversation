@@ -1011,6 +1011,28 @@ process.stdout.write('1.0.0: deleteSession refusals become coded errors; capabil
   ok('deleteSession error mapped to coded error; delete-capable=false falls back to legacy')
 }
 
+process.stdout.write('1.0.0: a session-owned refusal falls back to the legacy flow (the open session holds a write handle)\n')
+{
+  const fixture = await makeHome()
+  const { ctx, state } = makeHost(fixture)
+  state.persistence[SESSION_ID] = {}
+  const registry = ctx.get('workspaceRegistry')
+  registry.deleteSession = async () => {
+    const error = new Error('session "x" is already owned by an active write handle')
+    error.name = 'SessionAlreadyOwnedError'
+    throw error
+  }
+  const result = await plugin.deleteConversation(ctx, fakeState(fixture), SESSION_ID)
+  assert.equal(result.ok, true)
+  assert.equal(result.removed.fallbackFromOfficial, true)
+  assert.equal(result.removed.via, null)
+  assert.ok(result.warnings.some((warning) => warning.includes('fell back to the legacy deletion path')))
+  assert.equal(await exists(fixture.logDir), false, 'the legacy flow still deletes the log directory')
+  assert.deepEqual(state.cacheDeletes, [SESSION_ID], 'and the projection cache record')
+  await rm(fixture.home, { recursive: true, force: true })
+  ok('deleteSession refused with SessionAlreadyOwnedError → legacy fallback deletes the same things')
+}
+
 process.stdout.write('doctor report\n')
 {
   const fixture = await makeHome()
