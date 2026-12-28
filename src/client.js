@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
     var LEGACY_SLOT = 'sidebar.workspaces.session.menu.item'
     var LEGACY_ROW_ORDER = 500
     var STYLE_ID = 'dsh-plugin-delete-conversation/row.css'
-    var VERSION = '1.0.4'
+    var VERSION = '1.0.5'
     // Only the legacy fallback row and the self-rendered dialog use this; values
     // mirror the shipped Menu.module.css row and the theme's danger tokens.
     var CSS =
@@ -1593,7 +1593,6 @@ window.__ModuleLoader__.load({
                   label: text.menu,
                   icon: { key: ICON_KEY },
                   danger: true,
-                  separatorBefore: true,
                   afterContent: true,
                   failureLabel: text.failed,
                   run: function () {
@@ -1605,27 +1604,32 @@ window.__ModuleLoader__.load({
                   action.disabled = true
                   action.label = text.busy
                 }
-                // 1.0.3: add a "clean up empty sessions (N)" row when there are any
-                // (resolve may be async; the scan is cheap — only tiny logs are read).
+                // 1.0.3: add a "clean up empty sessions (N)" row when there are any.
+                // 1.0.5: both rows are footer (afterContent) entries and keep the order
+                // [clean up, delete] — the footer renders in array order — with one
+                // separator above them (archive → — → clean up → delete).
                 return postJson('/empty-sessions', {}).then(
                   function (result) {
                     var payload = result.payload
                     if (payload && payload.ok && (payload.count || 0) > 0) {
                       return [
-                        action,
                         {
                           id: ACTION_ID + '.clean-empty',
                           label: text.cleanEmptyMenu(payload.count),
                           separatorBefore: true,
+                          afterContent: true,
                           run: function () {
                             openCleanup()
                           },
                         },
+                        action,
                       ]
                     }
+                    action.separatorBefore = true
                     return [action]
                   },
                   function () {
+                    action.separatorBefore = true
                     return [action]
                   },
                 )
